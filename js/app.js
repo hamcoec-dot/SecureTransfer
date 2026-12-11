@@ -130,9 +130,10 @@ async function streamDownload(url, failMsg, open) {
 }
 
 function errText(e) {
-  // A browser that can't hold a large file (most often a private/incognito window, which keeps files in memory).
+  // The chosen file changed or moved while being read, or the browser can't hold a large file (most often a
+  // private/incognito window, which keeps files in memory).
   if (['NotReadableError', 'NotFoundError', 'QuotaExceededError'].includes(e?.name) || (e instanceof TypeError && /network error/i.test(e.message))) {
-    return 'This browser ran out of room for a file this large. Use a normal (not private or incognito) Chrome or Edge window, close other tabs, and try again.';
+    return 'The browser couldn\u2019t read this file or ran out of room for it. Make sure the file isn\u2019t open or being moved, use a normal (not private) Chrome or Edge window, close other tabs, and try again.';
   }
   const m = (e?.message || String(e)).replace(/^Firebase:\s*/, '').replace(/\s*\(auth\/[^)]+\)\.?$/, '');
   // A bare "Error" helps nobody: show the code so a screenshot says what went wrong.
