@@ -20,3 +20,4 @@ emulator-data/
 # Node
 node_modules/
 coverage/
+!functions/.env.demo-secure-transfer

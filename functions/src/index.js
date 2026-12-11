@@ -75,9 +75,14 @@ function requireUser(req) {
   }
   return { uid: req.auth.uid, email: t.email || '', admin: t.admin === true };
 }
-function requireAdmin(req) {
+/** An administrator needs both the sign-in claim and, right now, an active administrator record: a person
+ *  removed as an administrator (or removed altogether) loses the powers at once, not when their sign-in
+ *  token runs out. */
+async function requireAdmin(req) {
   const u = requireUser(req);
   if (!u.admin) throw new HttpsError('permission-denied', 'Only administrators can do that.');
+  const p = (await db.doc(`users/${u.uid}`).get()).data();
+  if (p?.admin !== true || p.removed === true) throw new HttpsError('permission-denied', 'Only administrators can do that.');
   return u;
 }
 const ms = (t) => (t instanceof Timestamp ? t.toMillis() : Number(t) || 0);
@@ -169,11 +174,18 @@ H.recordSignIn = async (req) => {
   const ref = db.doc(`users/${u.uid}`);
   const [snap, pub] = await Promise.all([ref.get(), db.doc(`publicKeys/${u.uid}`).get()]);
   const known = snap.exists ? snap.data().devices || {} : {};
+  // "No self-service reset" accounts: the password they have at their first full sign-in is the approved one.
+  // A later change through the email link is then blocked by checkSignIn until an administrator approves it.
+  const p = snap.exists ? snap.data() : {};
+  const baseline = p.noSelfReset && !p.approvedValidAfter
+    ? getAuth().getUser(u.uid).then((a) => ref.update({ approvedValidAfter: Date.parse(a.tokensValidAfterTime || 0) || Date.now() }))
+    : null;
   const isNew = device && !known[device];
   const work = [
     ref.set({ lastSignIn: Date.now(), devices: device ? { [device]: { label, first: known[device]?.first || Date.now(), last: Date.now() } } : {} }, { merge: true }),
     audit('signin', { note: isNew ? `new device: ${label}` : label }, req),
   ];
+  if (baseline) work.push(baseline);
   if (isNew && Object.keys(known).length) {
     const text = `${u.email} signed in to Secure Transfer from a new device (${label || 'unknown browser'}, IP ${req.rawRequest?.ip || 'unknown'}).` +
       ' If this was not you, contact the Election Commission right away.';
@@ -185,10 +197,11 @@ H.recordSignIn = async (req) => {
   return { admin: u.admin, needsKey: !pub.exists, name: user.name || '' };
 };
 
-/** Admin: invite a person to a folder (creating their account if needed). The browser then sends the
- *  password-setup email with Firebase Auth's own mailer. */
+/** Admin: invite a person (to a folder, or just an account). Creates their account if needed. Someone who
+ *  has never signed in gets a fresh setup email; someone who was removed (including for being unused) gets
+ *  their login turned back on. */
 H.invite = async (req) => {
-  const me = requireAdmin(req);
+  const me = await requireAdmin(req);
   const email = String(req.data?.email || '').trim().toLowerCase();
   if (!L.isEmail(email)) throw new HttpsError('invalid-argument', 'Enter a full email address.');
   const name = L.cleanText(req.data?.name, 80) || email;
@@ -197,25 +210,35 @@ H.invite = async (req) => {
   const perm = req.data?.perm;
   if (fid && !L.PERMS.includes(perm)) throw new HttpsError('invalid-argument', 'Pick what they can do.');
   const days = Number(req.data?.days || 0);
+  const folder = fid ? await getFolder(fid) : null;
   let user, created = false;
   try { user = await getAuth().getUserByEmail(email); }
   catch { user = await getAuth().createUser({ email, displayName: name, emailVerified: false }); created = true; }
-  await db.doc(`users/${user.uid}`).set({
-    email, name, org, removed: false, invitedBy: me.uid, ...(created ? { createdAt: Date.now() } : {}),
+  const ref = db.doc(`users/${user.uid}`);
+  const before = (await ref.get()).data() || {};
+  const restored = !created && (before.removed === true || user.disabled === true);
+  const pending = created || neverSignedIn(before, user);
+  await ref.set({
+    email, name, org, removed: false, invitedBy: me.uid, invitedAt: Date.now(), ...(created ? { createdAt: Date.now() } : {}),
     noSelfReset: req.data?.noSelfReset === true,
+    ...(restored ? { removedAt: FieldValue.delete(), removedWhy: FieldValue.delete() } : {}),
   }, { merge: true });
+  if (user.disabled) await getAuth().updateUser(user.uid, { disabled: false });
+  if (restored) await audit('user.restore', { target: email }, req);
   if (fid) {
-    const folder = await getFolder(fid);
     const until = days > 0 ? Date.now() + days * L.DAY_MS : ms(folder.deleteAt) || Date.now() + 3650 * L.DAY_MS;
     await db.doc(`folders/${fid}`).update({ [`members.${user.uid}`]: { perm, until: Timestamp.fromMillis(until), addedAt: Date.now() } });
     await audit('member.add', { folder: fid, target: email, note: `${perm} until ${new Date(until).toISOString().slice(0, 10)}` }, req);
-    if (!created) await notify(email, 'Secure Transfer: you were added to a folder',
+    if (!pending) await notify(email, 'Secure Transfer: you were added to a folder',
       `The Hamilton County Election Commission shared a folder with you (${perm === 'upload' ? 'you can send files' : perm === 'download' ? 'you can download files' : 'you can send and download files'}).`);
   } else {
     await audit('user.invite', { target: email }, req);
+    if (restored && !pending) await notify(email, 'Secure Transfer: your access was restored',
+      'The Hamilton County Election Commission turned your Secure Transfer account back on. Sign in with your email, password and authenticator app.');
   }
-  const emailed = created ? await passwordEmail(email, true).catch((e) => { logger.warn('invite mail failed', e.message); return false; }) : false;
-  return { uid: user.uid, created, emailed };
+  let emailed = false;
+  if (pending) emailed = await sendInvitation(user.uid, email).then(() => true, () => false);
+  return { uid: user.uid, created, pending, emailed };
 };
 
 /** Anyone: "Forgot your password?". Always answers the same way, so it can't be used to find accounts. */
@@ -234,63 +257,106 @@ H.requestPasswordEmail = async (req) => {
   return { ok: true };
 };
 
-/** Admin: send a fresh invitation email to someone who was invited but has never signed in (their first
- *  link expired or got lost). Their account is put back to a fresh, unusable password first, so any earlier
- *  setup link stops working once this one is sent. */
-H.resendInvite = async (req) => {
-  requireAdmin(req);
-  const uid = String(req.data?.uid || '');
-  if (!uid) throw new HttpsError('invalid-argument', 'Pick a person.');
-  const ref = db.doc(`users/${uid}`);
-  const [snap, user] = await Promise.all([ref.get(), getAuth().getUser(uid).catch(() => null)]);
-  if (!snap.exists || !user || snap.data().removed || user.disabled) throw new HttpsError('not-found', 'That person no longer has an account.');
-  const p = snap.data();
-  if (p.lastSignIn || user.metadata?.lastSignInTime) {
-    throw new HttpsError('failed-precondition', `${p.email} has already signed in. If they forgot their password, they can use “Forgot your password?”.`);
-  }
+/** True for someone who has never signed in, by our record and by the login's own. (The Auth emulator fills in
+ *  lastSignInTime when an account is created, so a time at creation doesn't count as a sign-in.) */
+function neverSignedIn(p, user) {
+  const last = Date.parse(user.metadata?.lastSignInTime || '') || 0;
+  const made = Date.parse(user.metadata?.creationTime || '') || 0;
+  return !p?.lastSignIn && last <= made + 5000;
+}
+
+/** Emails a fresh invitation (set-your-password link) to someone who has never signed in. Their account is
+ *  first given a new random password nobody knows. (Whether that also ends an earlier link before its
+ *  one-hour expiry depends on Identity Platform; the Auth emulator keeps it working.) With throttle,
+ *  refused within 2 minutes of the last email to them (checked and claimed in one transaction). */
+async function sendInvitation(uid, email, { throttle = false } = {}) {
   if (!mailConfigured()) throw new HttpsError('failed-precondition', 'Email isn’t set up, so the invitation can’t be sent.');
-  if (Date.now() - (p.passwordEmailAt || 0) < 2 * 60e3) throw new HttpsError('resource-exhausted', 'An email went to them less than 2 minutes ago. Wait a moment and try again.');
-  await ref.update({ passwordEmailAt: Date.now(), approvedValidAfter: FieldValue.delete() });
+  const ref = db.doc(`users/${uid}`);
+  await db.runTransaction(async (tx) => {
+    const p = (await tx.get(ref)).data() || {};
+    if (throttle && Date.now() - (p.passwordEmailAt || 0) < 2 * 60e3) {
+      throw new HttpsError('resource-exhausted', 'An email went to them less than 2 minutes ago. Wait a moment and try again.');
+    }
+    tx.update(ref, { passwordEmailAt: Date.now() });
+  });
   try {
     await getAuth().updateUser(uid, { password: randomBytes(32).toString('base64url') });
-    await passwordEmail(user.email, true);
+    await passwordEmail(email, true);
   } catch (e) {
-    logger.warn('resend invite failed', e.message);
+    logger.warn('invitation mail failed', e.message);
     await ref.update({ passwordEmailAt: 0 });
     throw new HttpsError('unavailable', 'The invitation email couldn’t be sent. Try again in a minute.');
   }
+  // A fresh start: a "no self-service reset" baseline is taken again at their first sign-in (recordSignIn),
+  // and the unused-account clock restarts.
+  await ref.update({ approvedValidAfter: FieldValue.delete(), invitedAt: Date.now() });
+}
+
+/** Admin: send a fresh invitation email to someone who was invited but has never signed in (their first
+ *  link expired or got lost). */
+H.resendInvite = async (req) => {
+  await requireAdmin(req);
+  const uid = String(req.data?.uid || '');
+  if (!uid) throw new HttpsError('invalid-argument', 'Pick a person.');
+  const [snap, user] = await Promise.all([db.doc(`users/${uid}`).get(), getAuth().getUser(uid).catch(() => null)]);
+  if (!snap.exists || !user || snap.data().removed || user.disabled) throw new HttpsError('not-found', 'That person no longer has an account. Invite them again instead.');
+  if (!neverSignedIn(snap.data(), user)) {
+    throw new HttpsError('failed-precondition', `${user.email} has already signed in. If they forgot their password, they can use “Forgot your password?”.`);
+  }
+  await sendInvitation(uid, user.email, { throttle: true });
   await audit('user.invite-resent', { target: user.email }, req);
   return { ok: true };
 };
 
+// Administrators are commission staff: only addresses at these domains can be made one.
+const STAFF_DOMAINS = ['govotehamiltontn.gov', 'hamiltontn.gov'];
+
 /** Admin: make a commission staff member an administrator, or take that away. Administrators can Quick send,
- *  see every folder and manage people. There is always at least one administrator, and nobody can remove
- *  their own administrator access (so the last one can't lock everyone out by mistake). Takes effect the next
- *  time the person signs in. */
+ *  see every folder and manage people. There is always at least one working administrator (record, sign-in
+ *  claim and login all active), and nobody can remove their own administrator access. The record is changed
+ *  first, in one transaction with the count, and takes effect at once (requireAdmin and the rules read it);
+ *  the sign-in claim follows. */
 H.setAdmin = async (req) => {
-  const me = requireAdmin(req);
+  const me = await requireAdmin(req);
   const uid = String(req.data?.uid || '');
   const makeAdmin = req.data?.admin === true;
   if (!uid) throw new HttpsError('invalid-argument', 'Pick a person.');
   const ref = db.doc(`users/${uid}`);
-  const [snap, user] = await Promise.all([ref.get(), getAuth().getUser(uid).catch(() => null)]);
-  if (!snap.exists || !user || snap.data().removed || user.disabled) throw new HttpsError('not-found', 'That person no longer has an account.');
-  if (!makeAdmin) {
-    if (uid === me.uid) throw new HttpsError('failed-precondition', 'You can’t remove your own administrator access. Ask another administrator.');
-    if ((await adminEmails()).length <= 1) throw new HttpsError('failed-precondition', 'There must always be at least one administrator.');
+  const user = await getAuth().getUser(uid).catch(() => null);
+  if (!user || user.disabled) throw new HttpsError('not-found', 'That person no longer has an account.');
+  if (makeAdmin && !STAFF_DOMAINS.includes(String(user.email || '').split('@').pop().toLowerCase())) {
+    throw new HttpsError('failed-precondition', `Only Election Commission staff can be administrators (addresses ending in @${STAFF_DOMAINS.join(' or @')}).`);
   }
+  if (!makeAdmin && uid === me.uid) throw new HttpsError('failed-precondition', 'You can’t remove your own administrator access. Ask another administrator.');
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists || snap.data().removed) throw new HttpsError('not-found', 'That person no longer has an account.');
+    if (!makeAdmin) {
+      const docs = (await tx.get(db.collection('users').where('admin', '==', true))).docs
+        .filter((d) => d.id !== uid && d.data().removed !== true);
+      const { users } = docs.length ? await getAuth().getUsers(docs.map((d) => ({ uid: d.id }))) : { users: [] };
+      if (!users.some((a) => !a.disabled && a.customClaims?.admin === true)) {
+        throw new HttpsError('failed-precondition', 'There must always be at least one administrator.');
+      }
+    }
+    // roleChangedAt restarts the unused-account clock, so someone just demoted isn't removed by cleanup at once.
+    tx.update(ref, { admin: makeAdmin, roleChangedAt: Date.now() });
+  });
   await getAuth().setCustomUserClaims(uid, { ...(user.customClaims || {}), admin: makeAdmin });
-  await ref.update({ admin: makeAdmin });
-  // Signed-in sessions pick up the change at their next sign-in; taking access away signs them out now.
   if (!makeAdmin) await getAuth().revokeRefreshTokens(uid);
   await audit(makeAdmin ? 'user.admin-add' : 'user.admin-remove', { target: user.email }, req);
-  await notify((await adminEmails()).filter((e) => e !== user.email), 'Secure Transfer: administrator change',
-    `${me.email} ${makeAdmin ? 'made' : 'removed'} ${user.email} ${makeAdmin ? 'an administrator' : 'as an administrator'}.`);
+  await Promise.all([
+    notify((await adminEmails()).filter((e) => e !== user.email), 'Secure Transfer: administrator change',
+      `${me.email} ${makeAdmin ? 'made' : 'removed'} ${user.email} ${makeAdmin ? 'an administrator' : 'as an administrator'}.`),
+    notify(user.email, makeAdmin ? 'Secure Transfer: you are now an administrator' : 'Secure Transfer: your administrator access was removed',
+      makeAdmin ? `${me.email} made you an administrator of Secure Transfer. It takes effect the next time you sign in. If you didn’t expect this, contact the Election Commission.`
+        : `${me.email} removed your administrator access to Secure Transfer. You keep the folders you were added to. If you didn’t expect this, contact the Election Commission.`),
+  ]);
   return { ok: true };
 };
 
 H.updateMember = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const { folder: fid, uid, perm, days, remove } = req.data || {};
   const folder = await getFolder(fid);
   if (!folder.members?.[uid]) throw new HttpsError('not-found', 'That person is not in this folder.');
@@ -309,7 +375,7 @@ H.updateMember = async (req) => {
 
 /** Admin: remove a person everywhere and sign them out of every device. */
 H.removeUser = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const uid = String(req.data?.uid || '');
   // There must always be an administrator: admin accounts can't be removed from the portal.
   if ((await db.doc(`users/${uid}`).get()).data()?.admin === true) throw new HttpsError('failed-precondition', 'Administrator accounts can’t be removed here.');
@@ -327,7 +393,7 @@ H.removeUser = async (req) => {
 
 /** Admin: approve a password reset for a "no self-service reset" account (after confirming with the person). */
 H.approveReset = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const uid = String(req.data?.uid || '');
   const u = await getAuth().getUser(uid);
   await db.doc(`users/${uid}`).set({ approvedValidAfter: Date.parse(u.tokensValidAfterTime || 0) || Date.now() }, { merge: true });
@@ -380,7 +446,7 @@ H.listFolders = async (req) => {
 };
 
 H.createFolder = async (req) => {
-  const me = requireAdmin(req);
+  const me = await requireAdmin(req);
   const s = await settings();
   const name = L.cleanText(req.data?.name, 100);
   if (!name) throw new HttpsError('invalid-argument', 'Give the folder a name.');
@@ -397,7 +463,7 @@ H.createFolder = async (req) => {
 };
 
 H.updateFolder = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const s = await settings();
   const fid = String(req.data?.folder || '');
   await getFolder(fid);
@@ -411,7 +477,7 @@ H.updateFolder = async (req) => {
 };
 
 H.deleteFolder = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const fid = String(req.data?.folder || '');
   await bucket().deleteFiles({ prefix: `folders/${fid}/` }).catch(() => {});
   await db.recursiveDelete(db.doc(`folders/${fid}`));
@@ -541,7 +607,7 @@ H.deleteFile = async (req) => {
 
 /** Admin: add wrapped keys so more people (or someone with a new key) can open existing files. */
 H.addFileKeys = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const { folder: fid, file: fileId, keys } = req.data || {};
   if (!keysValid(keys, Object.keys(keys || {}))) throw new HttpsError('invalid-argument', 'Bad keys.');
   const patch = {};
@@ -569,7 +635,7 @@ H.postMessage = async (req) => {
 
 /** Private one-to-one thread with a person: a hidden two-member folder, made on first use. */
 H.openThread = async (req) => {
-  const me = requireAdmin(req);
+  const me = await requireAdmin(req);
   const uid = String(req.data?.uid || '');
   const id = 'dm_' + createHash('sha256').update([me.uid, uid].sort().join(':')).digest('hex').slice(0, 20);
   const ref = db.doc(`folders/${id}`);
@@ -584,7 +650,7 @@ H.openThread = async (req) => {
 
 // ---------------------------------------------------------------- drop-off page (code instead of an account)
 H.createDropoff = async (req) => {
-  const me = requireAdmin(req);
+  const me = await requireAdmin(req);
   const s = await settings();
   const label = L.cleanText(req.data?.label, 100) || 'Drop-off';
   const days = checkDays(req.data?.days ?? s.defaultDays, s.maxDays);
@@ -661,7 +727,7 @@ H.dropoffFinish = async (req) => {
 
 // ---------------------------------------------------------------- quick send (link + optional password)
 H.createSend = async (req) => {
-  const u = requireAdmin(req);
+  const u = await requireAdmin(req);
   const s = await settings();
   const { fileId, name, sha256, size, keys, ext, accessHash, salt, iterations, hasPassword, label } = req.data || {};
   if (!/^[A-Za-z0-9_-]{8,40}$/.test(String(fileId))) throw new HttpsError('invalid-argument', 'Bad file id.');
@@ -725,7 +791,7 @@ H.sendOpen = async (req) => {
 };
 
 H.deleteSend = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const ref = db.doc(`sends/${String(req.data?.id || '')}`);
   const snap = await ref.get();
   if (snap.exists) { await bucket().file(snap.data().path).delete({ ignoreNotFound: true }); await ref.delete(); }
@@ -735,7 +801,7 @@ H.deleteSend = async (req) => {
 
 // ---------------------------------------------------------------- settings, log export
 H.saveSettings = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const { defaultDays, maxDays, removeUnusedDays } = req.data || {};
   const max = Number(maxDays);
   if (!L.ALLOWED_DAYS.includes(max)) throw new HttpsError('invalid-argument', 'Pick a longest period from the list.');
@@ -748,7 +814,7 @@ H.saveSettings = async (req) => {
 
 /** Admin, once: store the public half of the offline recovery key. Can't be replaced from the app. */
 H.setRecoveryKey = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const ref = db.doc('settings/recovery');
   if ((await ref.get()).exists) throw new HttpsError('already-exists', 'The recovery key is already set.');
   const jwk = req.data?.jwk;
@@ -759,7 +825,7 @@ H.setRecoveryKey = async (req) => {
 };
 
 H.exportLog = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const snap = await db.collection('audit').orderBy('seq').get();
   const rows = snap.docs.map((d) => d.data());
   const check = L.verifyChain(rows);
@@ -771,7 +837,7 @@ H.exportLog = async (req) => {
 };
 
 H.verifyLog = async (req) => {
-  requireAdmin(req);
+  await requireAdmin(req);
   const rows = (await db.collection('audit').orderBy('seq').get()).docs.map((d) => d.data());
   const head = await db.doc('auditMeta/head').get();
   const check = L.verifyChain(rows);
@@ -811,8 +877,8 @@ export async function runCleanup(now = Date.now()) {
     const cutoff = now - s.removeUnusedDays * L.DAY_MS;
     for (const u of (await db.collection('users').where('removed', '==', false).get()).docs) {
       const x = u.data();
-      // Administrators are never removed for being unused.
-      if (!x.admin && Math.max(x.lastSignIn || 0, x.createdAt || 0) < cutoff) {
+      // Administrators are never removed for being unused. An invitation (or a resent one) restarts the clock.
+      if (!x.admin && Math.max(x.lastSignIn || 0, x.createdAt || 0, x.invitedAt || 0, x.roleChangedAt || 0) < cutoff) {
         await db.doc(`users/${u.id}`).update({ removed: true, removedAt: now, removedWhy: 'unused' });
         await getAuth().updateUser(u.id, { disabled: true }).catch(() => {});
         users++;
@@ -829,7 +895,7 @@ export const cleanup = onSchedule({ schedule: 'every 60 minutes', timeZone: 'Ame
   logger.info('cleanup', r);
 });
 
-H.mailStatus = async (req) => { requireAdmin(req); return { configured: mailConfigured() }; };
+H.mailStatus = async (req) => { await requireAdmin(req); return { configured: mailConfigured() }; };
 
 // ---------------------------------------------------------------- passkeys (WebAuthn)
 // Identity Platform has no passkeys, so the portal runs WebAuthn itself: a verified passkey assertion (which

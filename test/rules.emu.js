@@ -33,6 +33,9 @@ beforeEach(async () => {
     await setDoc(doc(db, 'folders/f1/files/b'), { uploadedBy: 'up', everyone: false, visibleTo: ['up'] });
     await setDoc(doc(db, 'folders/f1/files/c'), { uploadedBy: 'admin1', everyone: false, visibleTo: ['admin1', 'both'] });
     await setDoc(doc(db, 'audit/x'), { action: 'test' });
+    await setDoc(doc(db, 'users/admin1'), { admin: true, removed: false });
+    await setDoc(doc(db, 'users/demoted'), { admin: false, removed: false }); // claim still says admin
+    await setDoc(doc(db, 'users/gonead'), { admin: true, removed: true });
     await setDoc(doc(db, 'privateKeys/dl'), { wrapped: 'w' });
   });
 });
@@ -113,6 +116,16 @@ test('quick sends: only administrators upload, nobody reads directly, records ar
   await assertFails(getBytes(ref(st('admin1', { admin: true }), 'sends/admin1/s1')));
   await assertFails(getDoc(doc(user('dl'), 'sends/x')));
   await assertSucceeds(getDoc(doc(user('admin1', { admin: true }), 'sends/x')));
+});
+
+test('a demoted or removed administrator loses admin access at once, though their sign-in still claims it', async () => {
+  for (const uid of ['demoted', 'gonead', 'norecord']) {
+    await assertFails(getDoc(doc(user(uid, { admin: true }), 'audit/x')));
+    await assertFails(getDoc(doc(user(uid, { admin: true }), 'folders/f1/files/b')));
+    await assertFails(uploadBytes(ref(st(uid, { admin: true }), `sends/${uid}/s1`), bytes, octet));
+    await assertFails(uploadBytes(ref(st(uid, { admin: true }), `folders/f1/${uid}/f1`), bytes, octet));
+  }
+  await assertSucceeds(getDoc(doc(user('admin1', { admin: true }), 'audit/x')));
 });
 
 test('a passkey sign-in counts as two factors; other custom tokens and passkey records do not open anything', async () => {

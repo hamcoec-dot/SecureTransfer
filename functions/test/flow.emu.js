@@ -68,6 +68,7 @@ async function download(fid, fileId, uid, who) {
 let fid, bobUid, carolUid, BOB, CAROL;
 before(async () => {
   await getAuth().createUser({ uid: 'admin1', email: 'nate@example.gov' });
+  await getAuth().setCustomUserClaims('admin1', { admin: true });
   await seedUser('admin1', true);
   K.recovery = await C.generateKeyPair();
   await db.doc('settings/recovery').set({ jwk: K.recovery.publicJwk, setAt: Date.now() });
@@ -249,36 +250,164 @@ test('forgot password answers the same for real and unknown addresses', async ()
   assert.deepEqual(await call('requestPasswordEmail', { email: 'not an email' }), { ok: true });
 });
 
-test('resend invite: only admins, only for people who never signed in, recorded', async () => {
-  const { uid } = await call('invite', { email: 'dana@example.gov', name: 'Dana' }, ADMIN);
+// Helpers for invitation tests: the emulator's mail stub writes to emuMail; links are checked on the Auth emulator.
+const AUTH_API = 'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1';
+async function mailsTo(to) {
+  return (await db.collection('emuMail').get()).docs.map((d) => d.data())
+    .filter((m) => (Array.isArray(m.to) ? m.to : [m.to]).includes(to)).sort((x, y) => x.at - y.at);
+}
+async function lastCode(to) {
+  const m = (await mailsTo(to)).at(-1);
+  return decodeURIComponent(m.text.match(/oobCode=([^\s&]+)/)[1]);
+}
+async function linkWorks(oobCode) {
+  const r = await fetch(`${AUTH_API}/accounts:resetPassword?key=fake`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ oobCode }) });
+  return r.ok;
+}
+const actionsLogged = async () => (await db.collection('audit').get()).docs.map((d) => d.data().entry);
+
+test('resend invite: a fresh link replaces the old one, only for people who never signed in, recorded', async () => {
+  const email = 'dana@example.gov';
+  const inv = await call('invite', { email, name: 'Dana' }, ADMIN);
+  assert.deepEqual([inv.created, inv.pending, inv.emailed], [true, true, true]);
+  const { uid } = inv;
+  assert.equal((await mailsTo(email)).length, 1);
+  assert.match((await mailsTo(email))[0].subject, /invited/);
+  const first = await lastCode(email);
+  assert.ok(await linkWorks(first), 'first link works');
+  assert.ok((await db.doc(`users/${uid}`).get()).data().invitedAt > 0);
+
   await rejects(call('resendInvite', { uid }, token('someone')), 'PERMISSION_DENIED');
+  await rejects(call('resendInvite', {}, ADMIN), 'INVALID_ARGUMENT');
   await rejects(call('resendInvite', { uid: 'nobody-here' }, ADMIN), 'NOT_FOUND');
-  // No mail account on the emulator: refused plainly, before anything about the account changes.
-  const before = (await getAuth().getUser(uid)).tokensValidAfterTime;
+  await rejects(call('resendInvite', { uid }, ADMIN), 'RESOURCE_EXHAUSTED'); // the invitation went out just now
+
+  await db.doc(`users/${uid}`).update({ passwordEmailAt: 0, approvedValidAfter: 123 });
+  const pwBefore = (await getAuth().getUser(uid)).passwordHash;
+  assert.deepEqual(await call('resendInvite', { uid }, ADMIN), { ok: true });
+  const after = (await db.doc(`users/${uid}`).get()).data();
+  assert.ok(after.passwordEmailAt > 0);
+  assert.equal(after.approvedValidAfter, undefined);
+  assert.notEqual((await getAuth().getUser(uid)).passwordHash, pwBefore, 'password replaced');
+  assert.equal((await mailsTo(email)).length, 2);
+  assert.match((await mailsTo(email))[1].subject, /invited/);
+  const second = await lastCode(email);
+  assert.ok(await linkWorks(second), 'new link works');
+  console.log(`# emulator: earlier link after resend ${await linkWorks(first) ? 'STILL WORKS' : 'refused'} (real check is on staging)`);
+  assert.ok((await actionsLogged()).some((e) => e.action === 'user.invite-resent' && e.target === email));
+  await rejects(call('resendInvite', { uid }, ADMIN), 'RESOURCE_EXHAUSTED');
+
+  // The unused-account clock restarts with each invitation.
+  await db.doc(`users/${uid}`).update({ createdAt: Date.now() - 100 * 864e5 });
+  await runCleanup(Date.now());
+  assert.equal((await db.doc(`users/${uid}`).get()).data().removed, false);
+
+  // Someone who signed in (by our record, or only by the login's own record) uses "Forgot your password?".
+  await db.doc(`users/${uid}`).update({ lastSignIn: Date.now(), passwordEmailAt: 0 });
   await rejects(call('resendInvite', { uid }, ADMIN), 'FAILED_PRECONDITION');
-  assert.equal((await getAuth().getUser(uid)).tokensValidAfterTime, before);
-  // Someone who has signed in gets "Forgot your password?" instead.
-  await db.doc(`users/${uid}`).update({ lastSignIn: Date.now() });
-  await rejects(call('resendInvite', { uid }, ADMIN), 'FAILED_PRECONDITION');
-  // Removed people can't be re-invited this way.
   await db.doc(`users/${uid}`).update({ lastSignIn: FieldValue.delete() });
-  await call('removeUser', { uid }, ADMIN);
-  await rejects(call('resendInvite', { uid }, ADMIN), 'NOT_FOUND');
+  await getAuth().updateUser(uid, { password: 'a long test password 123' });
+  await new Promise((r) => setTimeout(r, 6000)); // a sign-in at least a few seconds after the account was made
+  const si = await fetch(`${AUTH_API}/accounts:signInWithPassword?key=fake`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password: 'a long test password 123', returnSecureToken: true }) });
+  assert.ok(si.ok, 'emulator sign-in');
+  assert.ok((await getAuth().getUser(uid)).metadata.lastSignInTime);
+  await rejects(call('resendInvite', { uid }, ADMIN), 'FAILED_PRECONDITION');
+
+  // A disabled login is refused; a removed person is refused and pointed to inviting again.
+  const gus = (await call('invite', { email: 'gus@example.gov', name: 'Gus' }, ADMIN)).uid;
+  await db.doc(`users/${gus}`).update({ passwordEmailAt: 0 });
+  await getAuth().updateUser(gus, { disabled: true });
+  await rejects(call('resendInvite', { uid: gus }, ADMIN), 'NOT_FOUND');
+  await getAuth().updateUser(gus, { disabled: false });
+  await call('removeUser', { uid: gus }, ADMIN);
+  await rejects(call('resendInvite', { uid: gus }, ADMIN), 'NOT_FOUND');
 });
 
-test('administrators: staff can be made one and back; never zero, never yourself', async () => {
-  const { uid } = await call('invite', { email: 'erin@example.gov', name: 'Erin' }, ADMIN);
-  const ERIN = token(uid, { admin: true, email: 'erin@example.gov' });
-  await rejects(call('setAdmin', { uid, admin: true }, token(uid, { email: 'erin@example.gov' })), 'PERMISSION_DENIED');
+test('inviting again: a removed person gets their login back and a fresh setup email; a pending one a fresh email', async () => {
+  const email = 'gus@example.gov';
+  const { uid } = await getAuth().getUserByEmail(email);
+  const before = (await mailsTo(email)).length;
+  const r = await call('invite', { email, name: 'Gus' }, ADMIN);
+  assert.deepEqual([r.created, r.pending, r.emailed], [false, true, true]);
+  assert.equal((await getAuth().getUser(uid)).disabled, false);
+  const doc = (await db.doc(`users/${uid}`).get()).data();
+  assert.equal(doc.removed, false); assert.equal(doc.removedAt, undefined);
+  assert.equal((await mailsTo(email)).length, before + 1);
+  assert.ok((await actionsLogged()).some((e) => e.action === 'user.restore' && e.target === email));
+  // Already invited, never signed in, invited to a folder: a fresh setup email instead of "added to a folder".
+  const { id: f2 } = await call('createFolder', { name: 'Petitions', days: 7 }, ADMIN);
+  await db.doc(`users/${uid}`).update({ passwordEmailAt: 0 });
+  const r2 = await call('invite', { folder: f2, email, name: 'Gus', perm: 'upload', days: 7 }, ADMIN);
+  assert.deepEqual([r2.pending, r2.emailed], [true, true]);
+  assert.match((await mailsTo(email)).at(-1).subject, /invited/);
+});
+
+test('a failed invitation email is reported and can be resent; nothing else changes', async () => {
+  const email = 'mailfail@example.gov';
+  const r = await call('invite', { email, name: 'Mia' }, ADMIN);
+  assert.deepEqual([r.pending, r.emailed], [true, false]);
+  await db.doc(`users/${r.uid}`).update({ approvedValidAfter: 123 });
+  await rejects(call('resendInvite', { uid: r.uid }, ADMIN), 'UNAVAILABLE');
+  const d = (await db.doc(`users/${r.uid}`).get()).data();
+  assert.equal(d.passwordEmailAt, 0, 'can retry at once');
+  assert.equal(d.approvedValidAfter, 123, 'kept when nothing was sent');
+});
+
+test('"email reset turned off": the password at the first sign-in becomes the approved one', async () => {
+  const { uid } = await call('invite', { email: 'hal@example.gov', name: 'Hal', noSelfReset: true }, ADMIN);
+  assert.equal((await db.doc(`users/${uid}`).get()).data().approvedValidAfter, undefined);
+  await call('recordSignIn', { deviceId: 'd1', deviceLabel: 'test' }, token(uid, { email: 'hal@example.gov' }));
+  const a = await getAuth().getUser(uid);
+  assert.equal((await db.doc(`users/${uid}`).get()).data().approvedValidAfter, Date.parse(a.tokensValidAfterTime));
+});
+
+test('administrators: staff can be made one and back; at once; never zero, never yourself; staff addresses only', async () => {
+  const email = 'erin@govotehamiltontn.gov';
+  const { uid } = await call('invite', { email, name: 'Erin' }, ADMIN);
+  const ERIN = token(uid, { admin: true, email });
+  await rejects(call('setAdmin', { uid, admin: true }, token(uid, { email })), 'PERMISSION_DENIED');
+  await rejects(call('setAdmin', { admin: true }, ADMIN), 'INVALID_ARGUMENT');
+  await rejects(call('setAdmin', { uid: 'nobody-here', admin: true }, ADMIN), 'NOT_FOUND');
+  const outsider = (await call('invite', { email: 'ivan@example.gov', name: 'Ivan' }, ADMIN)).uid;
+  await rejects(call('setAdmin', { uid: outsider, admin: true }, ADMIN), 'FAILED_PRECONDITION');
+  const county = (await call('invite', { email: 'kim@hamiltontn.gov', name: 'Kim' }, ADMIN)).uid;
+  await call('setAdmin', { uid: county, admin: true }, ADMIN);
+  await call('setAdmin', { uid: county, admin: false }, ADMIN);
+  const gus = (await getAuth().getUserByEmail('gus@example.gov')).uid;
+  await call('removeUser', { uid: gus }, ADMIN);
+  await rejects(call('setAdmin', { uid: gus, admin: false }, ADMIN), 'NOT_FOUND'); // removed (and its login is off)
+
   await call('setAdmin', { uid, admin: true }, ADMIN);
   assert.equal((await getAuth().getUser(uid)).customClaims.admin, true);
   assert.equal((await db.doc(`users/${uid}`).get()).data().admin, true);
+  assert.match((await mailsTo(email)).at(-1).subject, /now an administrator/);
+  assert.ok((await mailsTo('admin1@example.gov')).some((m) => /administrator change/.test(m.subject)));
+  assert.deepEqual(await call('mailStatus', {}, ERIN), { configured: true });
   await rejects(call('setAdmin', { uid: 'admin1', admin: false }, ADMIN), 'FAILED_PRECONDITION'); // not yourself
+
+  // Removed: refused at once, even with a sign-in that still says administrator.
+  await db.doc(`users/${uid}`).update({ lastSignIn: Date.now() - 400 * 864e5, createdAt: Date.now() - 400 * 864e5 });
   await call('setAdmin', { uid, admin: false }, ADMIN);
   assert.equal((await getAuth().getUser(uid)).customClaims.admin, false);
   assert.equal((await db.doc(`users/${uid}`).get()).data().admin, false);
-  await rejects(call('setAdmin', { uid: 'admin1', admin: false }, ERIN), 'FAILED_PRECONDITION'); // the last one stays
-  const actions = (await db.collection('audit').get()).docs.map((d) => d.data().entry.action);
+  assert.match((await mailsTo(email)).at(-1).subject, /administrator access was removed/);
+  await rejects(call('mailStatus', {}, ERIN), 'PERMISSION_DENIED');
+  await rejects(call('setAdmin', { uid: 'admin1', admin: false }, ERIN), 'PERMISSION_DENIED');
+  // Just demoted and long unused: not removed by cleanup straight away.
+  await runCleanup(Date.now());
+  assert.equal((await db.doc(`users/${uid}`).get()).data().removed, false);
+
+  // Two administrators removing each other at the same moment: one always remains.
+  await call('setAdmin', { uid, admin: true }, ADMIN);
+  const out = await Promise.allSettled([call('setAdmin', { uid, admin: false }, ADMIN), call('setAdmin', { uid: 'admin1', admin: false }, ERIN)]);
+  assert.ok(out.some((o) => o.status === 'rejected'), 'one is refused');
+  const left = (await db.collection('users').where('admin', '==', true).get()).docs.filter((d) => !d.data().removed);
+  assert.ok(left.length >= 1);
+  for (const d of left) assert.equal((await getAuth().getUser(d.id)).customClaims?.admin, true);
+  if (out[0].status === 'rejected') await call('setAdmin', { uid: 'admin1', admin: true }, ERIN); // put things back
+
+  const actions = (await actionsLogged()).map((e) => e.action);
   assert.ok(actions.includes('user.admin-add') && actions.includes('user.admin-remove'));
 });
 

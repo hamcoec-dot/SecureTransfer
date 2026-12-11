@@ -13,12 +13,18 @@ service firebase.storage {
       return request.auth != null
         && (request.auth.token.firebase.sign_in_second_factor != null || passkey());
     }
+    // The sign-in claim and, right now, an active administrator record (see firestore.rules).
+    function isAdmin() {
+      return request.auth.token.get('admin', false) == true
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('admin', false) == true
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('removed', false) != true;
+    }
     function folder(fid) {
       return firestore.get(/databases/(default)/documents/folders/$(fid)).data;
     }
     function canUpload(fid) {
       return signedIn() && (
-        request.auth.token.get('admin', false) == true
+        isAdmin()
         || (request.auth.uid in folder(fid).members
             && folder(fid).members[request.auth.uid].perm in ['upload', 'both']
             && folder(fid).members[request.auth.uid].until > request.time));
@@ -37,7 +43,7 @@ service firebase.storage {
     // Quick sends: an administrator uploads the encrypted file once; it is read only through a signed link.
     match /sends/{uid}/{fileId} {
       allow read: if false;
-      allow create: if signedIn() && request.auth.token.get('admin', false) == true
+      allow create: if signedIn() && isAdmin()
         && request.auth.uid == uid
         && resource == null
         && request.resource.size <= 250 * 1024 * 1024

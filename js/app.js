@@ -864,6 +864,8 @@ async function viewRequests() {
     </tbody></table></div></div>`;
 }
 
+// Only these addresses can be made administrators (the server checks this too).
+const STAFF_DOMAINS = ['govotehamiltontn.gov', 'hamiltontn.gov'];
 async function viewPeople() {
   await loadFolders();
   return `<div class="head"><div><div class="eyebrow">Accounts</div><h1>People</h1><p>Everyone with an account. Only administrators can invite people; nobody can sign up on their own.</p></div>
@@ -874,13 +876,13 @@ async function viewPeople() {
       return `<tr><td><div class="person" style="border:0;padding:0;grid-template-columns:30px minmax(0,1fr)"><span class="avatar">${initials(p.name || p.email)}</span>
         <div style="min-width:0"><div class="nm">${esc(p.name || p.email)}${p.admin ? ' <span class="perm">Admin</span>' : ''}</div><div class="em">${esc(p.email)}</div></div></div></td>
         <td>${esc(p.org || '')}</td><td>${fs.map((f) => esc(f.name)).join('<br>') || '<span class="fine">None</span>'}</td>
-        <td>${p.lastSignIn ? fmtWhen(p.lastSignIn) : '<span class="fine">Never</span>'}${p.noSelfReset ? '<div class="fmeta">Email reset turned off</div>' : ''}</td>
+        <td>${p.lastSignIn ? fmtWhen(p.lastSignIn) : '<span class="fine">Never</span>' + (p.invitedAt ? `<div class="fmeta">Invitation sent ${fmtWhen(p.invitedAt)}</div>` : '')}${p.noSelfReset ? '<div class="fmeta">Email reset turned off</div>' : ''}</td>
         <td class="num"><div class="actions" style="justify-content:flex-end">
         ${!p.admin ? `<button class="btn small" data-act="message" data-uid="${p.uid}">Message</button>` : ''}
         ${!p.lastSignIn ? `<button class="btn small" data-act="resendinvite" data-uid="${p.uid}">Resend invite</button>` : ''}
         ${p.noSelfReset ? `<button class="btn small" data-act="approvereset" data-uid="${p.uid}">Approve reset</button>` : ''}
         <button class="btn small" data-act="pkremoveall" data-uid="${p.uid}">Remove passkeys</button>
-        ${!p.admin ? `<button class="btn small" data-act="makeadmin" data-uid="${p.uid}">Make administrator</button>`
+        ${!p.admin && STAFF_DOMAINS.includes(String(p.email).split('@').pop()) ? `<button class="btn small" data-act="makeadmin" data-uid="${p.uid}">Make administrator</button>`
           : p.uid !== S.user.uid ? `<button class="btn small" data-act="unadmin" data-uid="${p.uid}">Remove administrator</button>` : ''}
         ${!p.admin ? `<button class="btn small danger" data-act="removeuser" data-uid="${p.uid}">Remove</button>` : ''}</div></td></tr>`;
     }).join('')}</tbody></table></div></div>`;
@@ -900,7 +902,7 @@ function describe(e) {
   const folder = S.folders.find((f) => f.id === e.folder)?.name || '';
   const where = folder ? ` in “${folder}”` : '';
   const t = {
-    signin: 'signed in', 'signin.blocked': 'was blocked from signing in', 'user.invite': `invited ${e.target}`, 'user.invite-resent': `sent ${e.target} a new invitation`, 'user.admin-add': `made ${e.target} an administrator`, 'user.admin-remove': `removed ${e.target} as an administrator`, 'member.add': `gave ${e.target} access${where}`,
+    signin: 'signed in', 'signin.blocked': 'was blocked from signing in', 'user.invite': `invited ${e.target}`, 'user.invite-resent': `sent ${e.target} a new invitation`, 'user.restore': `turned ${e.target}’s account back on`, 'user.admin-add': `made ${e.target} an administrator`, 'user.admin-remove': `removed ${e.target} as an administrator`, 'member.add': `gave ${e.target} access${where}`,
     'member.remove': `removed ${e.target}${where}`, 'member.change': `changed ${e.target}’s access${where}`, 'user.remove': `removed ${e.target}`,
     'folder.create': 'created a folder', 'request.create': 'requested files', 'folder.delete': 'deleted a folder', 'folder.change': `changed${where}`,
     'file.upload': `uploaded a file${where}`, 'file.download': `downloaded a file${where}`, 'file.delete': `deleted a file${where}`, 'file.share': `unlocked a file for ${e.note}${where}`,
@@ -1108,13 +1110,13 @@ document.addEventListener('click', async (e) => {
       await api.removeUser({ uid: b.dataset.uid }); await loadFolders(); await render(true); toast('Removed.');
     } else if (act === 'resendinvite') {
       const who = S.people.find((x) => x.uid === b.dataset.uid);
-      const ok = await dialog({ title: 'Send a new invitation?', sub: `${who?.email || 'They'} will get a fresh email to set their password. Any earlier invitation link stops working. The new link expires in about an hour.`, ok: 'Send invitation' });
+      const ok = await dialog({ title: 'Send a new invitation?', sub: `${esc(who?.email || 'They')} will get a fresh email to set their password. The new link expires in about an hour.`, ok: 'Send invitation' });
       if (!ok) return;
       if (await busy(b, 'Sending…', () => api.resendInvite({ uid: b.dataset.uid }))) toast('Invitation sent.');
     } else if (act === 'makeadmin' || act === 'unadmin') {
       const on = act === 'makeadmin', who = S.people.find((x) => x.uid === b.dataset.uid)?.email || 'this person';
       const ok = await dialog(on
-        ? { title: `Make ${who} an administrator?`, sub: 'Only for Election Commission staff. They can Quick send, see every folder and file, and invite or remove people. It takes effect the next time they sign in. Files sent before now must be re-shared with them.', ok: 'Make administrator' }
+        ? { title: `Make ${who} an administrator?`, sub: 'Only for Election Commission staff (addresses ending in @govotehamiltontn.gov or @hamiltontn.gov). They can Quick send, see every folder and file, and invite or remove people. It takes effect the next time they sign in. Files sent before now must be re-shared with them.', ok: 'Make administrator' }
         : { title: `Remove ${who} as an administrator?`, sub: 'They are signed out now and keep only the folders they were added to.', ok: 'Remove administrator', danger: true });
       if (!ok) return;
       if (await busy(b, 'Saving…', () => api.setAdmin({ uid: b.dataset.uid, admin: on }))) { await loadFolders(); await render(true); toast(on ? 'Done. They are an administrator from their next sign-in.' : 'Administrator access removed.'); }
@@ -1175,7 +1177,7 @@ document.addEventListener('click', async (e) => {
 
 async function inviteTo(folder, p) {
   const r = await api.invite({ folder, email: p.email, name: p.name, org: p.org || '', perm: p.perm, days: p.days, noSelfReset: !!p.noSelfReset });
-  if (r.created) toast(r.emailed ? `Invitation sent to ${p.email}.` : `Account made for ${p.email}, but the invitation email couldn’t be sent. Check Settings → Email alerts.`);
+  if (r.pending) toast(r.emailed ? `Invitation sent to ${p.email}.` : `${p.email} has access, but the invitation email couldn’t be sent. Use Resend invite on the People page in a minute, or check Settings → Email alerts.`);
   else toast(`${p.email} now has access.`);
 }
 
