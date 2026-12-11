@@ -2,7 +2,7 @@
 // Callables are invoked over HTTP with unsigned ID tokens, which the Functions emulator accepts.
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { getFirestore, Timestamp } from 'firebase-admin/firestore';
+import { getFirestore, Timestamp, FieldValue } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 import { getAuth } from 'firebase-admin/auth';
 import * as C from '../../js/crypto.js';
@@ -247,6 +247,23 @@ test('forgot password answers the same for real and unknown addresses', async ()
   assert.deepEqual(await call('requestPasswordEmail', { email: 'nobody@example.gov' }), { ok: true });
   assert.deepEqual(await call('requestPasswordEmail', { email: 'nate@example.gov' }), { ok: true });
   assert.deepEqual(await call('requestPasswordEmail', { email: 'not an email' }), { ok: true });
+});
+
+test('resend invite: only admins, only for people who never signed in, recorded', async () => {
+  const { uid } = await call('invite', { email: 'dana@example.gov', name: 'Dana' }, ADMIN);
+  await rejects(call('resendInvite', { uid }, token('someone')), 'PERMISSION_DENIED');
+  await rejects(call('resendInvite', { uid: 'nobody-here' }, ADMIN), 'NOT_FOUND');
+  // No mail account on the emulator: refused plainly, before anything about the account changes.
+  const before = (await getAuth().getUser(uid)).tokensValidAfterTime;
+  await rejects(call('resendInvite', { uid }, ADMIN), 'FAILED_PRECONDITION');
+  assert.equal((await getAuth().getUser(uid)).tokensValidAfterTime, before);
+  // Someone who has signed in gets "Forgot your password?" instead.
+  await db.doc(`users/${uid}`).update({ lastSignIn: Date.now() });
+  await rejects(call('resendInvite', { uid }, ADMIN), 'FAILED_PRECONDITION');
+  // Removed people can't be re-invited this way.
+  await db.doc(`users/${uid}`).update({ lastSignIn: FieldValue.delete() });
+  await call('removeUser', { uid }, ADMIN);
+  await rejects(call('resendInvite', { uid }, ADMIN), 'NOT_FOUND');
 });
 
 test('one entry point: ping needs no sign-in, unknown actions refused', async () => {

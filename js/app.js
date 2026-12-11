@@ -46,7 +46,7 @@ const api = Object.fromEntries(['recordSignIn', 'invite', 'updateMember', 'remov
   'listFolders', 'createFolder', 'updateFolder', 'deleteFolder', 'recipients', 'finalizeUpload', 'getDownload', 'deleteFile',
   'addFileKeys', 'postMessage', 'openThread', 'createDropoff', 'dropoffStart', 'dropoffFinish', 'saveSettings',
   'setRecoveryKey', 'exportLog', 'verifyLog', 'mailStatus', 'createSend', 'sendInfo', 'sendOpen', 'deleteSend',
-  'passkeyRegisterOptions', 'passkeyRegister', 'passkeyLoginOptions', 'passkeyLogin', 'passkeyList', 'passkeyDelete', 'passkeySetUnlock', 'requestPasswordEmail'].map((n) => [n, call(n)]));
+  'passkeyRegisterOptions', 'passkeyRegister', 'passkeyLoginOptions', 'passkeyLogin', 'passkeyList', 'passkeyDelete', 'passkeySetUnlock', 'requestPasswordEmail', 'resendInvite'].map((n) => [n, call(n)]));
 
 // ---------------------------------------------------------------- state
 const S = { user: null, admin: false, name: '', privateKey: null, folders: [], files: {}, people: [], route: 'overview', arg: null };
@@ -877,6 +877,7 @@ async function viewPeople() {
         <td>${p.lastSignIn ? fmtWhen(p.lastSignIn) : '<span class="fine">Never</span>'}${p.noSelfReset ? '<div class="fmeta">Email reset turned off</div>' : ''}</td>
         <td class="num"><div class="actions" style="justify-content:flex-end">
         ${!p.admin ? `<button class="btn small" data-act="message" data-uid="${p.uid}">Message</button>` : ''}
+        ${!p.lastSignIn ? `<button class="btn small" data-act="resendinvite" data-uid="${p.uid}">Resend invite</button>` : ''}
         ${p.noSelfReset ? `<button class="btn small" data-act="approvereset" data-uid="${p.uid}">Approve reset</button>` : ''}
         <button class="btn small" data-act="pkremoveall" data-uid="${p.uid}">Remove passkeys</button>
         ${!p.admin ? `<button class="btn small danger" data-act="removeuser" data-uid="${p.uid}">Remove</button>` : ''}</div></td></tr>`;
@@ -897,7 +898,7 @@ function describe(e) {
   const folder = S.folders.find((f) => f.id === e.folder)?.name || '';
   const where = folder ? ` in “${folder}”` : '';
   const t = {
-    signin: 'signed in', 'signin.blocked': 'was blocked from signing in', 'user.invite': `invited ${e.target}`, 'member.add': `gave ${e.target} access${where}`,
+    signin: 'signed in', 'signin.blocked': 'was blocked from signing in', 'user.invite': `invited ${e.target}`, 'user.invite-resent': `sent ${e.target} a new invitation`, 'member.add': `gave ${e.target} access${where}`,
     'member.remove': `removed ${e.target}${where}`, 'member.change': `changed ${e.target}’s access${where}`, 'user.remove': `removed ${e.target}`,
     'folder.create': 'created a folder', 'request.create': 'requested files', 'folder.delete': 'deleted a folder', 'folder.change': `changed${where}`,
     'file.upload': `uploaded a file${where}`, 'file.download': `downloaded a file${where}`, 'file.delete': `deleted a file${where}`, 'file.share': `unlocked a file for ${e.note}${where}`,
@@ -1103,6 +1104,11 @@ document.addEventListener('click', async (e) => {
       const ok = await dialog({ title: 'Remove this person everywhere?', sub: 'They are signed out of every device and lose access to all folders.', ok: 'Remove', danger: true });
       if (!ok) return;
       await api.removeUser({ uid: b.dataset.uid }); await loadFolders(); await render(true); toast('Removed.');
+    } else if (act === 'resendinvite') {
+      const who = S.people.find((x) => x.uid === b.dataset.uid);
+      const ok = await dialog({ title: 'Send a new invitation?', sub: `${who?.email || 'They'} will get a fresh email to set their password. Any earlier invitation link stops working. The new link expires in about an hour.`, ok: 'Send invitation' });
+      if (!ok) return;
+      if (await busy(b, 'Sending…', () => api.resendInvite({ uid: b.dataset.uid }))) toast('Invitation sent.');
     } else if (act === 'approvereset') {
       const ok = await dialog({ title: 'Approve their password reset?', sub: 'Only do this after confirming with the person directly, for example by phone, that they reset it.', ok: 'Approve' });
       if (!ok) return;

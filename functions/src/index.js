@@ -8,7 +8,7 @@ import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { beforeUserCreated, beforeUserSignedIn, HttpsError as IdentityError } from 'firebase-functions/v2/identity';
 import { setGlobalOptions, logger } from 'firebase-functions/v2';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import * as L from './lib.js';
 import { sendMail, mailConfigured, SMTP_URL } from './mail.js';
 
@@ -231,6 +231,35 @@ H.requestPasswordEmail = async (req) => {
   await ref.update({ passwordEmailAt: Date.now() });
   await Promise.all([passwordEmail(email, false).catch((e) => logger.warn('reset mail failed', e.message)),
     audit('password.email', { actor: user.uid, actorEmail: email }, req)]);
+  return { ok: true };
+};
+
+/** Admin: send a fresh invitation email to someone who was invited but has never signed in (their first
+ *  link expired or got lost). Their account is put back to a fresh, unusable password first, so any earlier
+ *  setup link stops working once this one is sent. */
+H.resendInvite = async (req) => {
+  requireAdmin(req);
+  const uid = String(req.data?.uid || '');
+  if (!uid) throw new HttpsError('invalid-argument', 'Pick a person.');
+  const ref = db.doc(`users/${uid}`);
+  const [snap, user] = await Promise.all([ref.get(), getAuth().getUser(uid).catch(() => null)]);
+  if (!snap.exists || !user || snap.data().removed || user.disabled) throw new HttpsError('not-found', 'That person no longer has an account.');
+  const p = snap.data();
+  if (p.lastSignIn || user.metadata?.lastSignInTime) {
+    throw new HttpsError('failed-precondition', `${p.email} has already signed in. If they forgot their password, they can use “Forgot your password?”.`);
+  }
+  if (!mailConfigured()) throw new HttpsError('failed-precondition', 'Email isn’t set up, so the invitation can’t be sent.');
+  if (Date.now() - (p.passwordEmailAt || 0) < 2 * 60e3) throw new HttpsError('resource-exhausted', 'An email went to them less than 2 minutes ago. Wait a moment and try again.');
+  await ref.update({ passwordEmailAt: Date.now(), approvedValidAfter: FieldValue.delete() });
+  try {
+    await getAuth().updateUser(uid, { password: randomBytes(32).toString('base64url') });
+    await passwordEmail(user.email, true);
+  } catch (e) {
+    logger.warn('resend invite failed', e.message);
+    await ref.update({ passwordEmailAt: 0 });
+    throw new HttpsError('unavailable', 'The invitation email couldn’t be sent. Try again in a minute.');
+  }
+  await audit('user.invite-resent', { target: user.email }, req);
   return { ok: true };
 };
 
