@@ -263,6 +263,32 @@ H.resendInvite = async (req) => {
   return { ok: true };
 };
 
+/** Admin: make a commission staff member an administrator, or take that away. Administrators can Quick send,
+ *  see every folder and manage people. There is always at least one administrator, and nobody can remove
+ *  their own administrator access (so the last one can't lock everyone out by mistake). Takes effect the next
+ *  time the person signs in. */
+H.setAdmin = async (req) => {
+  const me = requireAdmin(req);
+  const uid = String(req.data?.uid || '');
+  const makeAdmin = req.data?.admin === true;
+  if (!uid) throw new HttpsError('invalid-argument', 'Pick a person.');
+  const ref = db.doc(`users/${uid}`);
+  const [snap, user] = await Promise.all([ref.get(), getAuth().getUser(uid).catch(() => null)]);
+  if (!snap.exists || !user || snap.data().removed || user.disabled) throw new HttpsError('not-found', 'That person no longer has an account.');
+  if (!makeAdmin) {
+    if (uid === me.uid) throw new HttpsError('failed-precondition', 'You can’t remove your own administrator access. Ask another administrator.');
+    if ((await adminEmails()).length <= 1) throw new HttpsError('failed-precondition', 'There must always be at least one administrator.');
+  }
+  await getAuth().setCustomUserClaims(uid, { ...(user.customClaims || {}), admin: makeAdmin });
+  await ref.update({ admin: makeAdmin });
+  // Signed-in sessions pick up the change at their next sign-in; taking access away signs them out now.
+  if (!makeAdmin) await getAuth().revokeRefreshTokens(uid);
+  await audit(makeAdmin ? 'user.admin-add' : 'user.admin-remove', { target: user.email }, req);
+  await notify((await adminEmails()).filter((e) => e !== user.email), 'Secure Transfer: administrator change',
+    `${me.email} ${makeAdmin ? 'made' : 'removed'} ${user.email} ${makeAdmin ? 'an administrator' : 'as an administrator'}.`);
+  return { ok: true };
+};
+
 H.updateMember = async (req) => {
   requireAdmin(req);
   const { folder: fid, uid, perm, days, remove } = req.data || {};

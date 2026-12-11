@@ -266,6 +266,22 @@ test('resend invite: only admins, only for people who never signed in, recorded'
   await rejects(call('resendInvite', { uid }, ADMIN), 'NOT_FOUND');
 });
 
+test('administrators: staff can be made one and back; never zero, never yourself', async () => {
+  const { uid } = await call('invite', { email: 'erin@example.gov', name: 'Erin' }, ADMIN);
+  const ERIN = token(uid, { admin: true, email: 'erin@example.gov' });
+  await rejects(call('setAdmin', { uid, admin: true }, token(uid, { email: 'erin@example.gov' })), 'PERMISSION_DENIED');
+  await call('setAdmin', { uid, admin: true }, ADMIN);
+  assert.equal((await getAuth().getUser(uid)).customClaims.admin, true);
+  assert.equal((await db.doc(`users/${uid}`).get()).data().admin, true);
+  await rejects(call('setAdmin', { uid: 'admin1', admin: false }, ADMIN), 'FAILED_PRECONDITION'); // not yourself
+  await call('setAdmin', { uid, admin: false }, ADMIN);
+  assert.equal((await getAuth().getUser(uid)).customClaims.admin, false);
+  assert.equal((await db.doc(`users/${uid}`).get()).data().admin, false);
+  await rejects(call('setAdmin', { uid: 'admin1', admin: false }, ERIN), 'FAILED_PRECONDITION'); // the last one stays
+  const actions = (await db.collection('audit').get()).docs.map((d) => d.data().entry.action);
+  assert.ok(actions.includes('user.admin-add') && actions.includes('user.admin-remove'));
+});
+
 test('one entry point: ping needs no sign-in, unknown actions refused', async () => {
   assert.deepEqual(await post('api', { op: 'ping' }), { ok: true });
   await rejects(call('nope', {}, ADMIN), 'NOT_FOUND');
