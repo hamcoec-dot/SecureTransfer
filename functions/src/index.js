@@ -66,23 +66,23 @@ async function readUrl(path) {
   return url;
 }
 
-function requireUser(req) {
+/** Signed in with both factors (or a passkey), and not removed. "admin" needs the sign-in claim and, right
+ *  now, an administrator record: a person removed as an administrator (or removed altogether) loses those
+ *  powers at once, not when their sign-in token runs out. */
+async function requireUser(req) {
   if (!req.auth) throw new HttpsError('unauthenticated', 'Please sign in.');
   const t = req.auth.token;
   const viaPasskey = t.firebase?.sign_in_provider === 'custom' && t.passkey === true;
   if (!t.firebase?.sign_in_second_factor && !viaPasskey) {
     throw new HttpsError('permission-denied', 'Sign in with your authenticator code first.');
   }
-  return { uid: req.auth.uid, email: t.email || '', admin: t.admin === true };
+  const p = (await db.doc(`users/${req.auth.uid}`).get()).data();
+  if (p?.removed === true) throw new HttpsError('permission-denied', 'This account no longer has access.');
+  return { uid: req.auth.uid, email: t.email || '', admin: t.admin === true && p?.admin === true };
 }
-/** An administrator needs both the sign-in claim and, right now, an active administrator record: a person
- *  removed as an administrator (or removed altogether) loses the powers at once, not when their sign-in
- *  token runs out. */
 async function requireAdmin(req) {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   if (!u.admin) throw new HttpsError('permission-denied', 'Only administrators can do that.');
-  const p = (await db.doc(`users/${u.uid}`).get()).data();
-  if (p?.admin !== true || p.removed === true) throw new HttpsError('permission-denied', 'Only administrators can do that.');
   return u;
 }
 const ms = (t) => (t instanceof Timestamp ? t.toMillis() : Number(t) || 0);
@@ -168,7 +168,7 @@ export const checkSignIn = beforeUserSignedIn({ region: 'us-east1' }, async (eve
 
 /** Called by the browser right after a full sign-in. Records the device and alerts on new ones. */
 H.recordSignIn = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const device = L.cleanText(req.data?.deviceId, 64);
   const label = L.cleanText(req.data?.deviceLabel, 120);
   const ref = db.doc(`users/${u.uid}`);
@@ -257,6 +257,17 @@ H.requestPasswordEmail = async (req) => {
   return { ok: true };
 };
 
+/** After signing someone out everywhere (which moves their tokensValidAfterTime), a "no self-service reset"
+ *  baseline moves with it, so they aren't then blocked at sign-in as if their password had been reset. */
+async function revokeAndRebaseline(uid) {
+  await getAuth().revokeRefreshTokens(uid);
+  const ref = db.doc(`users/${uid}`);
+  if ((await ref.get()).data()?.approvedValidAfter) {
+    const a = await getAuth().getUser(uid);
+    await ref.update({ approvedValidAfter: Date.parse(a.tokensValidAfterTime || 0) || Date.now() });
+  }
+}
+
 /** True for someone who has never signed in, by our record and by the login's own. (The Auth emulator fills in
  *  lastSignInTime when an account is created, so a time at creation doesn't count as a sign-in.) */
 function neverSignedIn(p, user) {
@@ -328,6 +339,10 @@ H.setAdmin = async (req) => {
     throw new HttpsError('failed-precondition', `Only Election Commission staff can be administrators (addresses ending in @${STAFF_DOMAINS.join(' or @')}).`);
   }
   if (!makeAdmin && uid === me.uid) throw new HttpsError('failed-precondition', 'You can’t remove your own administrator access. Ask another administrator.');
+  const current = (await ref.get()).data();
+  if (current && !current.removed && (current.admin === true) === makeAdmin && (user.customClaims?.admin === true) === makeAdmin) {
+    return { ok: true, unchanged: true }; // already so: nothing to change, nobody signed out or emailed
+  }
   await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists || snap.data().removed) throw new HttpsError('not-found', 'That person no longer has an account.');
@@ -343,7 +358,7 @@ H.setAdmin = async (req) => {
     tx.update(ref, { admin: makeAdmin, roleChangedAt: Date.now() });
   });
   await getAuth().setCustomUserClaims(uid, { ...(user.customClaims || {}), admin: makeAdmin });
-  if (!makeAdmin) await getAuth().revokeRefreshTokens(uid);
+  if (!makeAdmin) await revokeAndRebaseline(uid);
   await audit(makeAdmin ? 'user.admin-add' : 'user.admin-remove', { target: user.email }, req);
   await Promise.all([
     notify((await adminEmails()).filter((e) => e !== user.email), 'Secure Transfer: administrator change',
@@ -385,7 +400,7 @@ H.removeUser = async (req) => {
   (await db.collection('passkeys').where('uid', '==', uid).get()).docs.forEach((d) => batch.delete(d.ref));
   batch.set(db.doc(`users/${uid}`), { removed: true, removedAt: Date.now() }, { merge: true });
   await batch.commit();
-  await getAuth().revokeRefreshTokens(uid);
+  await revokeAndRebaseline(uid);
   await getAuth().updateUser(uid, { disabled: true });
   await audit('user.remove', { target: await userEmail(uid) }, req);
   return { ok: true };
@@ -403,7 +418,7 @@ H.approveReset = async (req) => {
 
 /** A person stores their public key once; a function replaces it after a reset (the old one is kept). */
 H.replaceKey = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const jwk = req.data?.jwk;
   if (!jwk || jwk.kty !== 'EC' || jwk.crv !== 'P-256' || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') {
     throw new HttpsError('invalid-argument', 'Bad key.');
@@ -423,7 +438,7 @@ H.replaceKey = async (req) => {
 // ---------------------------------------------------------------- folders
 /** The folders this person can open, with what they may do in each (admins see all, with members). */
 H.listFolders = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const now = Date.now();
   const out = [];
   const people = {};
@@ -487,7 +502,7 @@ H.deleteFolder = async (req) => {
 
 /** Public keys of everyone who should be able to open a new file in this folder, plus the recovery key. */
 H.recipients = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const fid = String(req.data?.folder || '');
   const [folder, admins, rec] = await Promise.all([getFolder(fid), db.collection('users').where('admin', '==', true).get(),
     db.doc('settings/recovery').get()]);
@@ -516,7 +531,7 @@ H.recipients = async (req) => {
 // ---------------------------------------------------------------- files
 /** After the browser uploads ciphertext to folders/{fid}/{uid}/{fileId}, it records the file here. */
 H.finalizeUpload = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const { folder: fid, fileId, name, sha256, size, keys, ext } = req.data || {};
   const folder = await getFolder(fid);
   const acc = L.access(memberOf(folder, u.uid), Date.now(), u.admin);
@@ -565,7 +580,7 @@ H.finalizeUpload = async (req) => {
 
 /** Checks access, counts and logs the download, returns a 5-minute link to the ciphertext. */
 H.getDownload = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const { folder: fid, file: fileId } = req.data || {};
   const folder = await getFolder(fid);
   const acc = L.access(memberOf(folder, u.uid), Date.now(), u.admin);
@@ -593,7 +608,7 @@ H.getDownload = async (req) => {
 };
 
 H.deleteFile = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const { folder: fid, file: fileId } = req.data || {};
   const ref = db.doc(`folders/${fid}/files/${fileId}`);
   const snap = await ref.get();
@@ -619,7 +634,7 @@ H.addFileKeys = async (req) => {
 
 // ---------------------------------------------------------------- messages (encrypted in the browser)
 H.postMessage = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const { folder: fid, box, keys } = req.data || {};
   const folder = await getFolder(fid);
   const acc = L.access(memberOf(folder, u.uid), Date.now(), u.admin);
@@ -930,7 +945,7 @@ const passkeyRef = (id) => db.doc(`passkeys/${createHash('sha256').update(String
 
 /** Signed in: options for adding a passkey to this account. */
 H.passkeyRegisterOptions = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const { rpID } = rpFor(req);
   const user = (await db.doc(`users/${u.uid}`).get()).data() || {};
   const existing = await db.collection('passkeys').where('uid', '==', u.uid).get();
@@ -946,7 +961,7 @@ H.passkeyRegisterOptions = async (req) => {
 
 /** Signed in: check the new passkey and store it, with the private key copy it unlocks (if any). */
 H.passkeyRegister = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const { origin, rpID } = rpFor(req);
   const challenge = await takeChallenge(req.data?.id, 'register', u.uid);
   let v;
@@ -1011,7 +1026,7 @@ H.passkeyLogin = async (req) => {
 /** Signed in: store the file-unlock copy for one of your passkeys (for passkeys that report PRF only when used,
  *  such as some password-manager extensions: set up after the first passkey sign-in). */
 H.passkeySetUnlock = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const ref = passkeyRef(req.data?.credentialId);
   const snap = await ref.get();
   if (!snap.exists || snap.data().uid !== u.uid) throw new HttpsError('not-found', 'That passkey isn’t on your account.');
@@ -1024,7 +1039,7 @@ H.passkeySetUnlock = async (req) => {
 
 /** Signed in: your passkeys; an administrator may ask for anyone's. */
 H.passkeyList = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const uid = u.admin && req.data?.uid ? String(req.data.uid) : u.uid;
   const q = await db.collection('passkeys').where('uid', '==', uid).get();
   return { passkeys: q.docs.map((d) => ({ id: d.id, label: d.data().label, createdAt: d.data().createdAt, lastUsed: d.data().lastUsed,
@@ -1033,7 +1048,7 @@ H.passkeyList = async (req) => {
 
 /** Signed in: remove one of your passkeys, or (administrator) one or all of someone else's. */
 H.passkeyDelete = async (req) => {
-  const u = requireUser(req);
+  const u = await requireUser(req);
   const uid = u.admin && req.data?.uid ? String(req.data.uid) : u.uid;
   const q = await db.collection('passkeys').where('uid', '==', uid).get();
   const gone = q.docs.filter((d) => req.data?.all === true || d.id === req.data?.id);

@@ -882,8 +882,8 @@ async function viewPeople() {
         ${!p.lastSignIn ? `<button class="btn small" data-act="resendinvite" data-uid="${p.uid}">Resend invite</button>` : ''}
         ${p.noSelfReset ? `<button class="btn small" data-act="approvereset" data-uid="${p.uid}">Approve reset</button>` : ''}
         <button class="btn small" data-act="pkremoveall" data-uid="${p.uid}">Remove passkeys</button>
-        ${!p.admin && STAFF_DOMAINS.includes(String(p.email).split('@').pop()) ? `<button class="btn small" data-act="makeadmin" data-uid="${p.uid}">Make administrator</button>`
-          : p.uid !== S.user.uid ? `<button class="btn small" data-act="unadmin" data-uid="${p.uid}">Remove administrator</button>` : ''}
+        ${p.admin ? (p.uid !== S.user.uid ? `<button class="btn small" data-act="unadmin" data-uid="${p.uid}">Remove administrator</button>` : '')
+          : STAFF_DOMAINS.includes(String(p.email).split('@').pop()) ? `<button class="btn small" data-act="makeadmin" data-uid="${p.uid}">Make administrator</button>` : ''}
         ${!p.admin ? `<button class="btn small danger" data-act="removeuser" data-uid="${p.uid}">Remove</button>` : ''}</div></td></tr>`;
     }).join('')}</tbody></table></div></div>`;
 }

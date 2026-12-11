@@ -394,6 +394,27 @@ test('administrators: staff can be made one and back; at once; never zero, never
   assert.match((await mailsTo(email)).at(-1).subject, /administrator access was removed/);
   await rejects(call('mailStatus', {}, ERIN), 'PERMISSION_DENIED');
   await rejects(call('setAdmin', { uid: 'admin1', admin: false }, ERIN), 'PERMISSION_DENIED');
+  // Everywhere else too, the stale "administrator" sign-in counts only as an ordinary person.
+  const { id: secret } = await call('createFolder', { name: 'Board only', days: 7 }, ADMIN);
+  const { fileId } = await upload(secret, 'admin1', ADMIN, 'a,b\n1,2\n');
+  const view = await call('listFolders', {}, ERIN);
+  assert.equal(view.admin, false);
+  assert.ok(!view.folders.some((f) => f.id === secret));
+  await rejects(call('getDownload', { folder: secret, file: fileId, useRecovery: true }, ERIN), 'PERMISSION_DENIED');
+  await rejects(call('deleteFile', { folder: secret, file: fileId }, ERIN), 'PERMISSION_DENIED');
+  assert.ok((await db.doc(`folders/${secret}/files/${fileId}`).get()).exists);
+  const pk = await db.collection('passkeys').add({ uid: 'admin1', label: 'test key', createdAt: Date.now() });
+  await rejects(call('passkeyDelete', { uid: 'admin1', all: true }, ERIN), 'NOT_FOUND'); // only their own (none)
+  assert.ok((await pk.get()).exists);
+  assert.equal((await call('passkeyList', { uid: 'admin1' }, ERIN)).passkeys.length, 0);
+  await pk.delete();
+  // Asking for what is already so changes nothing: no sign-out, no email, no log entry.
+  const mails = (await mailsTo(email)).length, logged = (await actionsLogged()).length;
+  const validAfter = (await getAuth().getUser(uid)).tokensValidAfterTime;
+  assert.deepEqual(await call('setAdmin', { uid, admin: false }, ADMIN), { ok: true, unchanged: true });
+  assert.equal((await mailsTo(email)).length, mails);
+  assert.equal((await actionsLogged()).length, logged);
+  assert.equal((await getAuth().getUser(uid)).tokensValidAfterTime, validAfter);
   // Just demoted and long unused: not removed by cleanup straight away.
   await runCleanup(Date.now());
   assert.equal((await db.doc(`users/${uid}`).get()).data().removed, false);
@@ -409,6 +430,33 @@ test('administrators: staff can be made one and back; at once; never zero, never
 
   const actions = (await actionsLogged()).map((e) => e.action);
   assert.ok(actions.includes('user.admin-add') && actions.includes('user.admin-remove'));
+});
+
+test('removed people are refused everywhere at once', async () => {
+  const gus = (await getAuth().getUserByEmail('gus@example.gov')).uid;
+  assert.equal((await db.doc(`users/${gus}`).get()).data().removed, true);
+  await rejects(call('listFolders', {}, token(gus, { email: 'gus@example.gov' })), 'PERMISSION_DENIED');
+  await rejects(call('recordSignIn', {}, token(gus, { email: 'gus@example.gov' })), 'PERMISSION_DENIED');
+});
+
+test('"email reset turned off" people are not blocked after being signed out by an administrator', async () => {
+  // Demoted administrator.
+  const email = 'nora@govotehamiltontn.gov';
+  const { uid } = await call('invite', { email, name: 'Nora', noSelfReset: true }, ADMIN);
+  await call('recordSignIn', { deviceId: 'd1', deviceLabel: 'test' }, token(uid, { email }));
+  await call('setAdmin', { uid, admin: true }, ADMIN);
+  await new Promise((r) => setTimeout(r, 1100)); // token times have one-second resolution
+  await call('setAdmin', { uid, admin: false }, ADMIN);
+  let a = await getAuth().getUser(uid);
+  assert.equal((await db.doc(`users/${uid}`).get()).data().approvedValidAfter, Date.parse(a.tokensValidAfterTime));
+  // Removed, then invited back.
+  await new Promise((r) => setTimeout(r, 1100));
+  await call('removeUser', { uid }, ADMIN);
+  a = await getAuth().getUser(uid);
+  assert.equal((await db.doc(`users/${uid}`).get()).data().approvedValidAfter, Date.parse(a.tokensValidAfterTime));
+  const r = await call('invite', { email, name: 'Nora', noSelfReset: true }, ADMIN);
+  assert.equal(r.pending, false);
+  assert.equal((await db.doc(`users/${uid}`).get()).data().approvedValidAfter, Date.parse(a.tokensValidAfterTime));
 });
 
 test('one entry point: ping needs no sign-in, unknown actions refused', async () => {
