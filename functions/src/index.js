@@ -712,7 +712,7 @@ H.dropoffStart = async (req) => {
   const fileId = L.newId(15);
   const path = `folders/${d.folder}/dropoff/${fileId}`;
   const [url] = EMULATED ? [`emulator:${path}`] : await bucket().file(path).getSignedUrl({
-    version: 'v4', action: 'write', expires: Date.now() + 30 * 60e3, contentType: 'application/octet-stream',
+    version: 'v4', action: 'write', expires: Date.now() + 60 * 60e3, contentType: 'application/octet-stream',
     extensionHeaders: { 'x-goog-content-length-range': `0,${L.MAX_FILE_BYTES + 1e6}` },
   });
   await ref.update({ uploads: FieldValue.increment(1) });

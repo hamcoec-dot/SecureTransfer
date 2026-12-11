@@ -35,7 +35,7 @@ service firebase.storage {
       allow create: if canUpload(fid)
         && request.auth.uid == uid
         && resource == null
-        && request.resource.size <= 250 * 1024 * 1024
+        && request.resource.size <= 2 * 1024 * 1024 * 1024 + 1024 * 1024
         && request.resource.contentType == 'application/octet-stream';
       allow update, delete: if false;
     }
@@ -46,7 +46,7 @@ service firebase.storage {
       allow create: if signedIn() && isAdmin()
         && request.auth.uid == uid
         && resource == null
-        && request.resource.size <= 250 * 1024 * 1024
+        && request.resource.size <= 2 * 1024 * 1024 * 1024 + 1024 * 1024
         && request.resource.contentType == 'application/octet-stream';
       allow update, delete: if false;
     }

@@ -114,25 +114,26 @@ function putWithProgress(url, body, headers, onProgress) {
     x.send(body);
   });
 }
-/** Download with progress. Returns the bytes, or throws `failMsg`. */
-async function getWithProgress(url, onProgress, failMsg) {
-  const res = await fetch(url, { referrerPolicy: 'no-referrer' });
-  if (!res.ok) throw new Error(failMsg);
+/** Download and decrypt piece by piece, so files of a few GB never sit whole in memory: `open(reader, write,
+ *  total)` decrypts (C.openFileStream / C.openSendStream). The plaintext is gathered in a Blob, which the
+ *  browser can keep on disk. Nothing is returned (or saved) unless the whole file decrypted and its fingerprint
+ *  matched. A dropped connection throws `failMsg`. */
+async function streamDownload(url, failMsg, open) {
+  const res = await fetch(url, { referrerPolicy: 'no-referrer' }).catch(() => null);
+  if (!res?.ok || !res.body) throw new Error(failMsg);
   const total = Number(res.headers.get('content-length')) || 0;
-  if (!res.body || !total) return new Uint8Array(await res.arrayBuffer());
-  const reader = res.body.getReader();
-  let out = new Uint8Array(total), got = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (got + value.length > out.length) { const bigger = new Uint8Array(Math.max(out.length * 2, got + value.length)); bigger.set(out.subarray(0, got)); out = bigger; }
-    out.set(value, got); got += value.length;
-    onProgress(Math.min(1, got / total));
-  }
-  return out.subarray(0, got);
+  const raw = res.body.getReader();
+  const reader = { read: () => raw.read().catch(() => { throw new Error(failMsg); }) };
+  const out = C.blobBuilder();
+  const result = await open(reader, (bytes) => out.add(bytes), total);
+  return { ...result, blob: out.done() };
 }
 
 function errText(e) {
+  // A browser that can't hold a large file (most often a private/incognito window, which keeps files in memory).
+  if (['NotReadableError', 'NotFoundError', 'QuotaExceededError'].includes(e?.name) || (e instanceof TypeError && /network error/i.test(e.message))) {
+    return 'This browser ran out of room for a file this large. Use a normal (not private or incognito) Chrome or Edge window, close other tabs, and try again.';
+  }
   const m = (e?.message || String(e)).replace(/^Firebase:\s*/, '').replace(/\s*\(auth\/[^)]+\)\.?$/, '');
   // A bare "Error" helps nobody: show the code so a screenshot says what went wrong.
   return m && m !== 'Error' ? m : `Something went wrong (${e?.code || 'unknown'}). Try again in a minute.`;
@@ -738,7 +739,7 @@ async function viewFolder(id) {
     <div class="grid-2"><div style="display:grid;gap:20px;min-width:0"><div class="panel">
       ${canUp ? `<div class="panel-b" style="border-bottom:1px solid var(--border)"><label class="drop" id="drop" for="file-input">
         <svg class="icon" style="width:26px;height:26px;color:var(--navy)"><use href="#i-up"/></svg><strong>Drop files here or choose files</strong>
-        <small>Up to 250 MB each. Encrypted before upload. Deleted automatically after ${f.days} days.</small></label>
+        <small>Up to 2 GB each. Encrypted before upload. Deleted automatically after ${f.days} days.</small></label>
         <input id="file-input" type="file" multiple hidden><p class="fine" id="up-status" role="status"></p></div>` : ''}
       ${rows ? `<div class="table-wrap"><table><thead><tr><th>File</th><th class="num">Size</th><th>Deleted in</th><th class="num"><span class="sr">Actions</span></th></tr></thead><tbody>${rows}</tbody></table></div>`
         : `<div class="empty">${f.perm === 'upload' ? 'You haven’t sent anything yet. Your files appear here, and only you and the Commission can see them.' : 'No files yet.'}</div>`}
@@ -823,15 +824,15 @@ async function newQuickSend(s) {
   if (!r) return;
   const file = document.getElementById('qs-file').files[0];
   if (!file) return toast('Choose a file.');
-  if (file.size > MAX || !ALLOWED.includes(extOf(file.name))) return toast('Files must be under 250 MB and a document, spreadsheet, image, text or zip file.');
+  if (file.size > MAX || !ALLOWED.includes(extOf(file.name))) return toast('Files must be under 2 GB and a document, spreadsheet, image, text or zip file.');
   const sub = fmtSize(file.size);
   let sealed, fileId, id;
   try {
     PG.show(`Getting ready to send ${file.name}…`, null, sub);
-    const [rec, mine, bytes] = await Promise.all([getDoc(doc(db, 'settings/recovery')), getDoc(doc(db, `publicKeys/${S.user.uid}`)), file.arrayBuffer()]);
+    const [rec, mine] = await Promise.all([getDoc(doc(db, 'settings/recovery')), getDoc(doc(db, `publicKeys/${S.user.uid}`))]);
     if (!rec.exists()) { PG.hide(); return toast('Create the recovery key in Settings first.'); }
     PG.show(`Encrypting ${file.name}`, 0, sub);
-    sealed = await C.sealSend(new Uint8Array(bytes), file.name, r.pw.trim(),
+    sealed = await C.sealSend(file, file.name, r.pw.trim(),
       [{ id: S.user.uid, publicJwk: mine.data().jwk }, { id: 'recovery', publicJwk: rec.data().jwk }], undefined,
       (p) => PG.show(`Encrypting ${file.name}`, p, sub));
     fileId = C.b64url(crypto.getRandomValues(new Uint8Array(15)));
@@ -952,13 +953,13 @@ function wireDrop() {
     catch (err) { toast('Message not sent: ' + errText(err)); }
   });
 }
-const MAX = 250 * 1024 * 1024;
+const MAX = 2 * 1024 * 1024 * 1024; // 2 GB; large files are handled piece by piece (see crypto.js)
 const ALLOWED = ['txt', 'csv', 'tsv', 'json', 'xml', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'odt', 'ods', 'png', 'jpg', 'jpeg', 'gif', 'tif', 'tiff', 'heic', 'zip', 'geojson', 'kml', 'kmz', 'shp', 'dbf', 'prj', 'md'];
 async function uploadFiles(list) {
   const f = folderById(S.arg);
   if (!f || !list.length) return;
   const bad = list.filter((x) => x.size > MAX || !ALLOWED.includes(extOf(x.name)));
-  if (bad.length) { toast(`${bad.map((x) => x.name).join(', ')} can’t be sent: files must be under 250 MB and a document, spreadsheet, image, text or zip file.`); list = list.filter((x) => !bad.includes(x)); if (!list.length) return; }
+  if (bad.length) { toast(`${bad.map((x) => x.name).join(', ')} can’t be sent: files must be under 2 GB and a document, spreadsheet, image, text or zip file.`); list = list.filter((x) => !bad.includes(x)); if (!list.length) return; }
   // Ask for the recipients' keys now, while any options dialog is open.
   const recipientsP = api.recipients({ folder: f.id });
   recipientsP.catch(() => {});
@@ -988,10 +989,8 @@ async function uploadFiles(list) {
     }
     for (const [i, file] of list.entries()) {
       const sub = `${list.length > 1 ? `File ${i + 1} of ${list.length} · ` : ''}${fmtSize(file.size)}`;
-      step(`Reading ${file.name}…`, null, sub);
-      const data = new Uint8Array(await file.arrayBuffer());
       step(`Encrypting ${file.name}`, 0, sub);
-      const sealed = await C.sealFile(data, file.name, recipients, (p) => PG.show(`Encrypting ${file.name}`, p, sub));
+      const sealed = await C.sealFile(file, file.name, recipients, (p) => PG.show(`Encrypting ${file.name}`, p, sub));
       const fileId = C.toB64(crypto.getRandomValues(new Uint8Array(15))).replace(/\+/g, '-').replace(/\//g, '_');
       step(`Uploading ${file.name}`, 0, sub);
       const task = uploadBytesResumable(sref(storage, `folders/${f.id}/${S.user.uid}/${fileId}`), sealed.ciphertext, { contentType: 'application/octet-stream' });
@@ -1017,13 +1016,12 @@ async function downloadFile(id, recoveryKey = null) {
   try {
     PG.show(`Getting ${nm} ready…`, null, sub);
     const r = await api.getDownload({ folder: f.id, file: id, useRecovery: !!recoveryKey });
-    PG.show(`Downloading ${nm}`, 0, sub);
-    const ct = await getWithProgress(r.url, (p) => PG.show(`Downloading ${nm}`, p, sub), 'The download link expired. Try again.');
-    const sealed = { keys: r.keys, name: r.name, sha256: r.sha256, ciphertext: ct };
-    PG.show(`Decrypting ${nm}`, 0, sub);
-    const onP = (p) => PG.show(`Decrypting ${nm}`, p, sub);
-    const out = recoveryKey ? await C.openFile(sealed, 'recovery', recoveryKey, onP) : await C.openFile(sealed, S.user.uid, S.privateKey, onP);
-    saveBlob(out.data, out.fileName);
+    PG.show(`Downloading and decrypting ${nm}`, 0, sub);
+    const sealed = { keys: r.keys, name: r.name, sha256: r.sha256 };
+    const out = await streamDownload(r.url, 'The download link expired. Try again.', (rd, write, total) =>
+      C.openFileStream(sealed, recoveryKey ? 'recovery' : S.user.uid, recoveryKey || S.privateKey, rd, write,
+        (p) => PG.show(`Downloading and decrypting ${nm}`, p, sub), total));
+    saveBlob(out.blob, out.fileName);
     PG.hide();
     toast(`Saved ${out.fileName}. Fingerprint matches.`);
     if (file?.deleteAfterDownload || file?.maxDownloads) render(true);
@@ -1219,7 +1217,7 @@ $('#f-drop').addEventListener('submit', async (e) => {
   err.textContent = '';
   if (!code || !sender || !files.length) { err.textContent = 'Enter the code, your name and email, and choose at least one file.'; return; }
   const bad = files.filter((x) => x.size > MAX || !ALLOWED.includes(extOf(x.name)));
-  if (bad.length) { err.textContent = `${bad.map((x) => x.name).join(', ')}: files must be under 250 MB and a document, spreadsheet, image, text or zip file.`; return; }
+  if (bad.length) { err.textContent = `${bad.map((x) => x.name).join(', ')}: files must be under 2 GB and a document, spreadsheet, image, text or zip file.`; return; }
   const btn = $('#f-drop button[type=submit]');
   btn.disabled = true;
   try {
@@ -1227,8 +1225,8 @@ $('#f-drop').addEventListener('submit', async (e) => {
       const sub = `${files.length > 1 ? `File ${i + 1} of ${files.length} · ` : ''}${fmtSize(file.size)}`;
       status.textContent = `Sending ${file.name}…`;
       PG.show(`Getting ready to send ${file.name}…`, null, sub);
-      const [start, bytes] = await Promise.all([api.dropoffStart({ id, code, ext: extOf(file.name) }), file.arrayBuffer()]);
-      const sealed = await C.sealFile(new Uint8Array(bytes), file.name, start.recipients, (p) => PG.show(`Encrypting ${file.name}`, p, sub));
+      const start = await api.dropoffStart({ id, code, ext: extOf(file.name) });
+      const sealed = await C.sealFile(file, file.name, start.recipients, (p) => PG.show(`Encrypting ${file.name}`, p, sub));
       PG.show(`Uploading ${file.name}`, 0, sub);
       await putWithProgress(start.url, sealed.ciphertext, { 'Content-Type': 'application/octet-stream', 'x-goog-content-length-range': `0,${MAX + 1e6}` },
         (p) => PG.show(`Uploading ${file.name}`, p, sub));
@@ -1275,13 +1273,12 @@ $('#f-send').addEventListener('submit', async (e) => {
     PG.show(sendMeta.hasPassword ? 'Checking the password…' : 'Checking the link…', null, sub);
     const access = await C.sendAccess(secret, pw, sendMeta.salt, sendMeta.iterations);
     const r = await api.sendOpen({ id, access });
-    PG.show('Downloading', 0, sub);
-    const ct = await getWithProgress(r.url, (p) => PG.show('Downloading', p, sub), 'The download didn\u2019t finish. Reload the page and try again.');
-    PG.show('Decrypting', 0, sub);
-    const out = await C.openSend(secret, pw, sendMeta.salt, sendMeta.iterations, { name: r.name, sha256: r.sha256, ciphertext: ct },
-      (p) => PG.show('Decrypting', p, sub));
+    PG.show('Downloading and decrypting', 0, sub);
+    const out = await streamDownload(r.url, 'The download didn\u2019t finish. Reload the page and try again.', (rd, write, total) =>
+      C.openSendStream(secret, pw, sendMeta.salt, sendMeta.iterations, { name: r.name, sha256: r.sha256 }, rd, write,
+        (p) => PG.show('Downloading and decrypting', p, sub), total));
     PG.hide();
-    saveBlob(out.data, out.fileName);
+    saveBlob(out.blob, out.fileName);
     status.innerHTML = `Saved <b>${esc(out.fileName)}</b>. Fingerprint <span class="mono">${out.sha256.slice(0, 16)}\u2026</span> matches what was sent.`;
     sendMeta.remaining -= 1;
     if (sendMeta.remaining > 0) $('#send-btn').disabled = false;

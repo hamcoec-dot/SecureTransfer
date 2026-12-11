@@ -126,3 +126,75 @@ test('a remembered-computer copy of the private key opens files and its device k
   const other = await c.sealPrivateKeyForDevice(kp.privateKey);
   await assert.rejects(c.openPrivateKeyFromDevice(other.deviceKey, record));
 });
+
+// ---------- large files, piece by piece ----------
+const MiB = 1024 * 1024;
+function rand(n) { const b = new Uint8Array(n); for (let i = 0; i < n; i += 65536) crypto.getRandomValues(b.subarray(i, Math.min(n, i + 65536))); return b; }
+/** A stream reader handing out `bytes` in random-sized pieces, as a download would. */
+function reader(bytes) {
+  let at = 0;
+  return { async read() {
+    if (at >= bytes.length) return { done: true };
+    const n = 1 + Math.floor(Math.random() * 200000);
+    const value = bytes.slice(at, at + n); at += value.length;
+    return { done: false, value };
+  } };
+}
+async function collect(fn) { const parts = []; const r = await fn((b) => { parts.push(b); }); return { r, data: new Uint8Array(await new Blob(parts).arrayBuffer()) }; }
+
+test('streaming SHA-256 matches WebCrypto for every length near a block edge and any split', async () => {
+  for (const n of [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 1000, MiB + 3]) {
+    const data = rand(n);
+    const want = await c.sha256Hex(data);
+    assert.equal(new c.Sha256().update(data).hex(), want, `length ${n}`);
+    const h = new c.Sha256();
+    for (let i = 0; i < n;) { const k = 1 + Math.floor(Math.random() * 100); h.update(data.subarray(i, i + k)); i += k; }
+    assert.equal(h.hex(), want, `split, length ${n}`);
+  }
+});
+
+test('large-file pieces: encryptBlob and decryptStream match the whole-file format both ways', async () => {
+  const key = await c.newFileKey();
+  for (const n of [0, 5, MiB, MiB + 1, 2 * MiB, 17 * MiB + 12345]) {
+    const data = rand(n);
+    const sha = await c.sha256Hex(data);
+    const b = await c.encryptBlob(key, new Blob([data]));
+    assert.equal(b.sha256, sha);
+    const ct = new Uint8Array(await b.ciphertext.arrayBuffer());
+    assert.equal(ct.length, 16 + n + Math.max(1, Math.ceil(n / MiB)) * 16);
+    assert.deepEqual((await c.decryptFile(key, ct)).data, data, `whole-file decrypt of streamed, ${n}`);
+    const whole = await c.encryptFile(key, data);
+    for (const src of [ct, whole.ciphertext]) {
+      const { r, data: out } = await collect((w) => c.decryptStream(key, reader(src), w));
+      assert.equal(r, sha); assert.deepEqual(out, data, `stream decrypt, ${n}`);
+    }
+  }
+});
+
+test('large-file pieces: changed, truncated, extended or reordered downloads are refused', async () => {
+  const key = await c.newFileKey();
+  const ct = new Uint8Array(await (await c.encryptBlob(key, new Blob([rand(3 * MiB + 100)]))).ciphertext.arrayBuffer());
+  const full = MiB + 16;
+  const flipped = ct.slice(); flipped[16 + full + 5] ^= 1;
+  const truncated = ct.slice(0, 16 + 2 * full);           // drops the last chunk exactly at a boundary
+  const extended = new Uint8Array([...ct, 1, 2, 3]);
+  const swapped = ct.slice(); swapped.set(ct.subarray(16, 16 + full), 16 + full); swapped.set(ct.subarray(16 + full, 16 + 2 * full), 16);
+  for (const bad of [flipped, truncated, extended, swapped]) {
+    await assert.rejects(c.decryptStream(key, reader(bad), () => {}), /changed or damaged/);
+  }
+  await assert.rejects(c.decryptStream(key, reader(new Uint8Array([1, 2, 3])), () => {}), /Not a Secure Transfer file/);
+});
+
+test('sealFile and sealSend take a File/Blob; openFileStream and openSendStream read them as they download', async () => {
+  const a = await c.generateKeyPair(), rec = await c.generateKeyPair();
+  const data = rand(2 * MiB + 7);
+  const sealed = await c.sealFile(new Blob([data]), 'Big.csv', [{ id: 'a', publicJwk: a.publicJwk }, { id: 'recovery', publicJwk: rec.publicJwk }]);
+  const ct = new Uint8Array(await sealed.ciphertext.arrayBuffer());
+  const { r, data: out } = await collect((w) => c.openFileStream({ ...sealed, ciphertext: undefined }, 'a', a.privateKey, reader(ct), w));
+  assert.equal(r.fileName, 'Big.csv'); assert.deepEqual(out, data);
+  await assert.rejects(c.openFileStream({ ...sealed, sha256: 'f'.repeat(64) }, 'a', a.privateKey, reader(ct), () => {}), /Fingerprint/);
+  const s = await c.sealSend(new Blob([data]), 'Big.csv', 'pw', [{ id: 'recovery', publicJwk: rec.publicJwk }], FAST);
+  const sct = new Uint8Array(await s.ciphertext.arrayBuffer());
+  const got = await collect((w) => c.openSendStream(s.secret, 'pw', s.salt, s.iterations, s, reader(sct), w));
+  assert.equal(got.r.fileName, 'Big.csv'); assert.deepEqual(got.data, data);
+});

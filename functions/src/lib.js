@@ -3,7 +3,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export const DAY_MS = 864e5;
 export const ALLOWED_DAYS = [1, 7, 14, 30, 60, 90, 180];
-export const MAX_FILE_BYTES = 250 * 1024 * 1024;
+export const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 export const PERMS = ['download', 'upload', 'both'];
 
 /** File types people may send. Encrypted contents can't be scanned, so we limit by extension. */

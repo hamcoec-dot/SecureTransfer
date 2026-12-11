@@ -10,6 +10,8 @@
  *   ephemeral ECDH -> HKDF-SHA-256 -> AES-KW.
  * - The file name is encrypted with the file key too. A SHA-256 fingerprint of the plaintext is kept so both
  *   sides can confirm a file arrived unchanged.
+ * - Large files (up to a few GB) are read, encrypted, downloaded and decrypted piece by piece (encryptBlob,
+ *   decryptStream), in the same format, so they never have to fit in memory at once.
  */
 const subtle = globalThis.crypto.subtle;
 const enc = new TextEncoder();
@@ -244,6 +246,164 @@ export async function decryptFile(fileKey, ciphertext, onProgress) {
   return { data: out, sha256: hex(await subtle.digest('SHA-256', out)) };
 }
 
+// ---------- large files: piece by piece, so a file of a few GB never has to fit in memory ----------
+// WebCrypto has no incremental SHA-256, so the fingerprint of a streamed file is computed here (FIPS 180-4).
+const K256 = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+export class Sha256 {
+  constructor() {
+    this.h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    this.w = new Uint32Array(64);
+    this.block = new Uint8Array(64);
+    this.used = 0;   // bytes waiting in this.block
+    this.length = 0; // total bytes hashed
+  }
+  _compress(b, o) {
+    const w = this.w, h = this.h;
+    for (let i = 0; i < 16; i++) w[i] = (b[o + 4 * i] << 24) | (b[o + 4 * i + 1] << 16) | (b[o + 4 * i + 2] << 8) | b[o + 4 * i + 3];
+    for (let i = 16; i < 64; i++) {
+      const x = w[i - 15], y = w[i - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const t1 = (hh + S1 + ((e & f) ^ (~e & g)) + K256[i] + w[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const t2 = (S0 + ((a & bb) ^ (a & c) ^ (bb & c))) | 0;
+      hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = bb; bb = a; a = (t1 + t2) | 0;
+    }
+    h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  update(data) {
+    let i = 0;
+    const n = data.length;
+    this.length += n;
+    if (this.used) {
+      const take = Math.min(64 - this.used, n);
+      this.block.set(data.subarray(0, take), this.used);
+      this.used += take; i = take;
+      if (this.used < 64) return this;
+      this._compress(this.block, 0); this.used = 0;
+    }
+    for (; i + 64 <= n; i += 64) this._compress(data, i);
+    if (i < n) { this.block.set(data.subarray(i), 0); this.used = n - i; }
+    return this;
+  }
+  hex() {
+    const bits = this.length * 8;
+    const pad = new Uint8Array(((this.used < 56 ? 56 : 120) - this.used) + 8);
+    pad[0] = 0x80;
+    const dv = new DataView(pad.buffer);
+    dv.setUint32(pad.length - 8, Math.floor(bits / 2 ** 32));
+    dv.setUint32(pad.length - 4, bits >>> 0);
+    const len = this.length;
+    this.update(pad);
+    this.length = len;
+    return Array.from(this.h, (x) => x.toString(16).padStart(8, '0')).join('');
+  }
+}
+
+const READ_SIZE = 16 * CHUNK_SIZE;   // read the original file 16 MiB at a time
+const FLUSH_SIZE = 64 * 1024 * 1024; // hand encrypted pieces to the browser's Blob storage (which can use disk)
+
+/** Join pieces into a Blob as they come, so large results don't pile up in memory. */
+export function blobBuilder(type = 'application/octet-stream') {
+  let acc = null, parts = [], held = 0;
+  return {
+    add(bytes) {
+      parts.push(bytes); held += bytes.length;
+      if (held >= FLUSH_SIZE) { acc = new Blob(acc ? [acc, ...parts] : parts, { type }); parts = []; held = 0; }
+    },
+    done() { return new Blob(acc ? [acc, ...parts] : parts, { type }); },
+  };
+}
+
+/** Encrypt a Blob/File in the same format as encryptFile, reading and writing piece by piece. Returns
+ *  { ciphertext: Blob, sha256 }. */
+export async function encryptBlob(fileKey, blob, onProgress) {
+  const total = blob.size;
+  const count = Math.max(1, Math.ceil(total / CHUNK_SIZE));
+  if (count > 0xffffffff) throw new Error('File too large.');
+  const prefix = randomBytes(8);
+  const header = new Uint8Array(HEADER_LEN);
+  header.set(MAGIC, 0); header.set(prefix, 4);
+  new DataView(header.buffer).setUint32(12, CHUNK_SIZE);
+  const out = blobBuilder();
+  out.add(header);
+  const hash = new Sha256();
+  let buf = new Uint8Array(0), bufStart = 0;
+  for (let i = 0; i < count; i++) {
+    const s = i * CHUNK_SIZE, e = Math.min(total, s + CHUNK_SIZE);
+    if (i === 0 || s >= bufStart + buf.length) {
+      bufStart = s;
+      buf = new Uint8Array(await blob.slice(s, Math.min(total, s + READ_SIZE)).arrayBuffer());
+      hash.update(buf);
+    }
+    out.add(new Uint8Array(await subtle.encrypt(
+      { name: 'AES-GCM', iv: chunkIv(prefix, i), additionalData: chunkAad(i, i === count - 1) }, fileKey,
+      buf.subarray(s - bufStart, e - bufStart))));
+    if (onProgress) onProgress((i + 1) / count);
+  }
+  return { ciphertext: out.done(), sha256: hash.hex() };
+}
+
+/**
+ * Decrypt piece by piece what encryptFile/encryptBlob produced, as it downloads. `reader` is a stream reader
+ * ({ read() -> { done, value } }); `write(bytes)` receives the plaintext in order. Throws on any tampering,
+ * truncation or extra data. Returns the plaintext's sha256. `total` (the ciphertext length, if known) is
+ * only for onProgress.
+ */
+export async function decryptStream(fileKey, reader, write, onProgress, total = 0) {
+  let buf = new Uint8Array(4 * CHUNK_SIZE), len = 0, seen = 0, prefix = null, full = 0, index = 0;
+  const hash = new Sha256();
+  const bad = () => new Error('This file was changed or damaged after it was encrypted.');
+  async function chunk(last) {
+    const take = last ? len : full;
+    if (take < TAG_LEN) throw bad();
+    let pt;
+    try {
+      pt = new Uint8Array(await subtle.decrypt(
+        { name: 'AES-GCM', iv: chunkIv(prefix, index), additionalData: chunkAad(index, last) }, fileKey, buf.subarray(0, take)));
+    } catch { throw bad(); }
+    buf.copyWithin(0, take, len); len -= take; index++;
+    hash.update(pt);
+    await write(pt);
+  }
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (len + value.length > buf.length) {
+      const bigger = new Uint8Array(Math.max(buf.length * 2, len + value.length));
+      bigger.set(buf.subarray(0, len)); buf = bigger;
+    }
+    buf.set(value, len); len += value.length; seen += value.length;
+    if (!prefix && len >= HEADER_LEN) {
+      if (MAGIC.some((b, i) => buf[i] !== b)) throw new Error('Not a Secure Transfer file.');
+      prefix = buf.slice(4, 12);
+      const size = new DataView(buf.buffer).getUint32(12);
+      if (size < 1 || size > 64 * CHUNK_SIZE) throw new Error('Not a Secure Transfer file.');
+      full = size + TAG_LEN;
+      buf.copyWithin(0, HEADER_LEN, len); len -= HEADER_LEN;
+    }
+    // A chunk is processed once more data follows it, so the last one is known when the stream ends.
+    while (prefix && len > full) await chunk(false);
+    if (onProgress && total) onProgress(Math.min(1, seen / total));
+  }
+  if (!prefix) throw new Error('Not a Secure Transfer file.');
+  await chunk(true);
+  return hash.hex();
+}
+
 export async function sha256Hex(data) {
   return hex(await subtle.digest('SHA-256', data instanceof Uint8Array ? data : new Uint8Array(data)));
 }
@@ -256,7 +416,7 @@ export async function sha256Hex(data) {
 export async function sealFile(data, fileName, recipients, onProgress) {
   if (!recipients.some((r) => r.id === 'recovery')) throw new Error('The recovery key must be a recipient.');
   const fileKey = await newFileKey();
-  const { ciphertext, sha256 } = await encryptFile(fileKey, data, onProgress);
+  const { ciphertext, sha256 } = data instanceof Blob ? await encryptBlob(fileKey, data, onProgress) : await encryptFile(fileKey, data, onProgress);
   const name = await encryptText(fileKey, fileName, 'file name v1');
   const keys = {};
   for (const r of recipients) keys[r.id] = await wrapFileKey(fileKey, r.id, r.publicJwk);
@@ -272,6 +432,19 @@ export async function openFile(sealed, id, privateKey, onProgress) {
   const { data, sha256 } = await decryptFile(fileKey, sealed.ciphertext, onProgress);
   if (sealed.sha256 && sha256 !== sealed.sha256) throw new Error('Fingerprint does not match.');
   return { data, fileName, sha256 };
+}
+
+/** Open a sealed file as it downloads: like openFile, but the ciphertext comes from `reader` and the plaintext
+ *  goes to `write` piece by piece. Throws if the fingerprint doesn't match (only after everything was written:
+ *  the caller must then throw away what it received). Returns { fileName, sha256 }. */
+export async function openFileStream(sealed, id, privateKey, reader, write, onProgress, total) {
+  const entry = sealed.keys[id];
+  if (!entry) throw new Error('This file was not shared with you.');
+  const fileKey = await unwrapFileKey(entry, id, privateKey);
+  const fileName = await decryptText(fileKey, sealed.name, 'file name v1');
+  const sha256 = await decryptStream(fileKey, reader, write, onProgress, total);
+  if (sealed.sha256 && sha256 !== sealed.sha256) throw new Error('Fingerprint does not match.');
+  return { fileName, sha256 };
 }
 
 // ---------- Quick send (a link, and optionally a password, instead of an account) ----------
@@ -314,7 +487,7 @@ export async function sealSend(data, fileName, password, recipients, iterations 
   const secret = randomBytes(24);
   const salt = randomBytes(16);
   const { fileKey, access } = await sendMaterial(secret, password, salt, iterations);
-  const { ciphertext, sha256 } = await encryptFile(fileKey, data, onProgress);
+  const { ciphertext, sha256 } = data instanceof Blob ? await encryptBlob(fileKey, data, onProgress) : await encryptFile(fileKey, data, onProgress);
   const name = await encryptText(fileKey, fileName, 'file name v1');
   const keys = {};
   for (const r of recipients) keys[r.id] = await wrapFileKey(fileKey, r.id, r.publicJwk);
@@ -334,4 +507,13 @@ export async function openSend(secretB64url, password, saltB64, iterations, seal
   const { data, sha256 } = await decryptFile(fileKey, sealed.ciphertext, onProgress);
   if (sealed.sha256 && sha256 !== sealed.sha256) throw new Error('Fingerprint does not match.');
   return { data, fileName, sha256 };
+}
+
+/** Recipient side, as it downloads (see openFileStream). */
+export async function openSendStream(secretB64url, password, saltB64, iterations, sealed, reader, write, onProgress, total) {
+  const { fileKey } = await sendMaterial(fromB64url(secretB64url), password, fromB64(saltB64), iterations);
+  const fileName = await decryptText(fileKey, sealed.name, 'file name v1');
+  const sha256 = await decryptStream(fileKey, reader, write, onProgress, total);
+  if (sealed.sha256 && sha256 !== sealed.sha256) throw new Error('Fingerprint does not match.');
+  return { fileName, sha256 };
 }
