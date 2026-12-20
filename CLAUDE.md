@@ -29,12 +29,23 @@ access before any work on the owner's PC, on Firebase or Google Cloud, or with t
 - **Two Firebase projects:** test `hcec-secure-transfer-staging` (site with `?staging`) and live
   `hcec-secure-transfer`. Never touch any other Firebase or Google Cloud project.
 - **Browser API keys are restricted** to the referrer `https://govotehamiltontn.gov/*` and these APIs:
-  identitytoolkit, securetoken, firestore, firebasestorage, firebaseappcheck. A new site address or a new
-  Firebase API must be added to that restriction on both projects (the owner pastes those commands).
+  identitytoolkit, securetoken, firestore, firebasestorage, firebaseappcheck. Keep the referrer origin-wide,
+  never a `/SecureTransfer/` path (the sign-in library sends no referrer, so Google matches the origin). A new
+  site address or a new Firebase API must be added on both projects (the owner pastes those commands); test
+  key changes on the test project first. The Firebase web API key in `js/config.js` is public by design, not a
+  leak: close secret-scanning alerts for it as "Used in tests".
+- **App Check (bot protection) stays on** in both projects.
+- **A new or renamed site on govotehamiltontn.gov** also needs the main site's 404 "sites" list updated (see the
+  govote-pages-case-redirects skill).
 - **Administrators:** only addresses at @govotehamiltontn.gov or @hamiltontn.gov can be made administrators.
   Admin powers need both the sign-in claim and `users/{uid}.admin === true`, in the functions and in the
   Firestore and Storage rules. Removing someone's administrator access, or removing a person, takes effect at
   once. Keep all of this when changing sign-in or permission code.
+- **Accounts are by invitation only:** nobody can sign up. Sign-in is password plus authenticator app (TOTP),
+  or a passkey.
+- **Don't force one-time senders and receivers into accounts.** Most outside people need one file once: they
+  use Quick send links or drop-off links. Accounts are for repeat users. The goal is at least Verifyle's
+  features, plus extras.
 - **Only administrators can Quick send.** Outside people send files through folders they were added to or
   drop-off links.
 - **Portal email** (invitations, password links, alerts) is sent by the portal's own functions from
