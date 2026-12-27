@@ -6,4 +6,4 @@ The project's rules live in AGENTS.md, so every AI tool reads the same ones. Don
 
 Private rules, never committed, for sessions working in the owner's local copy:
 
-@../SecureTransfer-private/CLAUDE.md
+@../SecureTransfer-private/AGENTS.md

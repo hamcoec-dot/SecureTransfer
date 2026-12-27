@@ -39,7 +39,8 @@ Firebase: Auth (Identity Platform), Firestore and Storage in us-east1, 2nd-gen F
   (`ALLOWED_EXTENSIONS` in `lib.js`).
 - Download: the `api` checks permission, logs it and returns a 5-minute signed link.
 - Deletion: the folder's period (1, 7, 14, 30, 60, 90 or 180 days; defaults 7, longest 90). Hourly `cleanup`,
-  with a bucket lifecycle rule (181 days) and a Firestore TTL as backstops.
+  with a bucket lifecycle rule (181 days) as the backstop for stored files. `firestore.indexes.json` sets no Firestore
+  TTL (`"ttl": false`).
 
 ## Activity log
 Written only by the functions, hash-chained so changes show, checkable and exportable by administrators.
