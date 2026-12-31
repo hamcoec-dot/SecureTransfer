@@ -2,7 +2,7 @@
 
 Written 2026-12-27 for an AI agent (Gemini in Antigravity) taking over from Claude. Rules are in
 [AGENTS.md](../AGENTS.md); this page is state, open items and things that are easy to get wrong. Keep it current
-and short. Facts that shouldn't be public are in `../SecureTransfer-private/HANDOFF.md`.
+and short. Facts that shouldn't be public are in `../../SecureTransfer-private/HANDOFF.md`.
 
 ## What this is
 A file portal for the Hamilton County (Tennessee) Election Commission: the commission shares files with outside
