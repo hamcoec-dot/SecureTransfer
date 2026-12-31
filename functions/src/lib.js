@@ -1,5 +1,5 @@
 // Pure helpers shared by the functions. No Firebase imports here, so they test without emulators.
-import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { createHash, hkdfSync, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 
 export const DAY_MS = 864e5;
 export const ALLOWED_DAYS = [1, 7, 14, 30, 60, 90, 180];
@@ -110,3 +110,16 @@ export function newOtpCode() { return String(randomInt(0, 1e6)).padStart(6, '0')
 export function normalizeOtp(code) { return String(code ?? '').replace(/\D/g, ''); }
 export function isOtpCode(code) { return /^\d{6}$/.test(String(code ?? '')); }
 export function sendAuthMode(d) { return d?.authMode || (d?.hasPassword ? 'password' : 'none'); }
+
+const SEND_INFO_ACCESS = 'HCEC Secure Transfer send access v1';
+/** Matches js/crypto.js deriveSendMaterial() for passwordless (OTP) quick sends. Rejects non-canonical base64url. */
+export function sendAccessHash(secretB64url) {
+  const s = String(secretB64url ?? '');
+  const ikm = Buffer.from(s, 'base64url');
+  if (ikm.length < 16 || ikm.toString('base64url') !== s) throw new Error('Invalid send link secret.');
+  const access = Buffer.from(hkdfSync('sha256', ikm, Buffer.alloc(32), SEND_INFO_ACCESS, 32));
+  return createHash('sha256').update(access.toString('base64url')).digest('hex');
+}
+export function sendLinkUrl(portalUrl, staging, id, secret) {
+  return `${portalUrl}${staging ? '?staging' : ''}#send-${id}.${secret}`;
+}

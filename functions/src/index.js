@@ -788,7 +788,7 @@ H.createSend = async (req) => {
     label: L.cleanText(label, 100), createdBy: u.uid, creatorEmail: u.email, createdAt: now,
     expiresAt: Timestamp.fromMillis(now + days * L.DAY_MS), maxDownloads, downloads: 0, failures: 0,
     ...(authMode === 'otp' ? {
-      recipientEmail,
+      recipientEmail, linkEmailSentAt: 0,
       otpHash: '', otpSalt: '', otpExpiresAt: 0, otpLastSentAt: 0, otpCycleSent: 0, otpTotalSent: 0, otpAttempts: 0,
     } : {}),
   });
@@ -910,6 +910,90 @@ H.sendOtp = async (req) => {
 
   await audit('send.otp-sent', { file: ref.id, actor: 'link', target: txRes.recipientEmail }, req);
   return { ok: true, expiresAt: txRes.expiresAt, remainingSends: txRes.remainingSends, cooldownSeconds: 60 };
+};
+
+/** Admin: optionally email an email-code quick send link once to the recipient address on file. */
+H.sendLink = async (req) => {
+  await requireAdmin(req);
+  const ref = sendRef(req.data?.id);
+  const secret = req.data?.secret;
+  if (typeof secret !== 'string' || !/^[A-Za-z0-9_-]{20,64}$/.test(secret)) {
+    throw new HttpsError('invalid-argument', 'This link is not complete. Copy the whole link.');
+  }
+  let derivedHash;
+  try { derivedHash = L.sendAccessHash(secret); }
+  catch { throw new HttpsError('invalid-argument', 'This link is not complete. Copy the whole link.'); }
+  const derivedBuf = Buffer.from(derivedHash, 'hex');
+  const now = Date.now();
+
+  const txRes = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return { ok: false, status: 'not-found', msg: 'This link has expired or was already used.' };
+    const d = snap.data();
+    if (ms(d.expiresAt) < now || d.downloads >= d.maxDownloads) {
+      return { ok: false, status: 'not-found', msg: 'This link has expired or was already used.' };
+    }
+    if ((d.failures || 0) >= 10 || (d.otpAttempts || 0) >= OTP_MAX_ATTEMPTS) {
+      return { ok: false, status: 'resource-exhausted', msg: 'Too many wrong tries on this link. Create a new quick send.' };
+    }
+    if (L.sendAuthMode(d) !== 'otp' || !L.isEmail(d.recipientEmail)) {
+      return { ok: false, status: 'failed-precondition', msg: 'Only email-code quick sends can email the link.' };
+    }
+    if (!mailConfigured()) {
+      return { ok: false, status: 'failed-precondition', msg: 'Email isn’t set up on this server right now. Copy and send the link yourself.' };
+    }
+    if (Number(d.linkEmailSentAt) > 0) {
+      return { ok: false, status: 'already-exists', msg: 'The link was already emailed for this quick send.' };
+    }
+    const expectedBuf = Buffer.from(String(d.accessHash || ''), 'hex');
+    if (derivedBuf.length !== expectedBuf.length || !timingSafeEqual(derivedBuf, expectedBuf)) {
+      return { ok: false, status: 'invalid-argument', msg: 'This link does not match the quick send. Copy and send the link yourself.' };
+    }
+    tx.update(ref, { linkEmailSentAt: now });
+    return {
+      ok: true, recipientEmail: d.recipientEmail, label: d.label || '',
+      expiresAt: ms(d.expiresAt), maxDownloads: d.maxDownloads,
+    };
+  });
+
+  if (!txRes.ok) throw new HttpsError(txRes.status, txRes.msg);
+
+  const url = L.sendLinkUrl(PORTAL_URL, STAGING, ref.id, secret);
+  const expiresText = new Date(txRes.expiresAt).toLocaleString('en-US', {
+    timeZone: 'America/New_York', month: 'short', day: 'numeric', year: 'numeric',
+    hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+  });
+  const limitText = `${txRes.maxDownloads} download${txRes.maxDownloads === 1 ? '' : 's'}`;
+  try {
+    await sendMail(
+      txRes.recipientEmail,
+      'Hamilton County Election Commission sent you a file',
+      'The Hamilton County Election Commission sent you a file securely.' +
+      (txRes.label ? `\n\nAbout this file: ${txRes.label}` : '') +
+      `\n\nOpen this link to download it:\n${url}\n\n` +
+      'When the page opens, click “Send me a code” to receive a 6-digit download code in a separate email.\n\n' +
+      `This link expires on ${expiresText} and allows up to ${limitText}.\n\n` +
+      'If you didn’t expect this email, you can ignore it.\n\n' +
+      'Hamilton County Election Commission · Secure Transfer',
+    );
+  } catch (e) {
+    logger.warn('link mail failed', e.message);
+    try {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return;
+        const cur = snap.data();
+        if (Number(cur.linkEmailSentAt) === now) tx.update(ref, { linkEmailSentAt: 0 });
+      });
+    } catch (rollbackErr) {
+      logger.warn('link rollback failed', rollbackErr.message);
+    }
+    await audit('send.link-mail-failed', { file: ref.id, target: txRes.recipientEmail }, req);
+    throw new HttpsError('unavailable', 'The link email couldn’t be sent right now. Copy and send the link yourself.');
+  }
+
+  await audit('send.link-sent', { file: ref.id, target: txRes.recipientEmail }, req);
+  return { ok: true };
 };
 
 /** Anyone with the link (and password or email code): check access, count the download, return a 5-minute link. */
@@ -1112,7 +1196,7 @@ export const cleanup = onSchedule({ schedule: 'every 60 minutes', timeZone: 'Ame
   logger.info('cleanup', r);
 });
 
-H.mailStatus = async (req) => { await requireAdmin(req); return { configured: mailConfigured(), sendOtp: true }; };
+H.mailStatus = async (req) => { await requireAdmin(req); return { configured: mailConfigured(), sendOtp: true, sendLink: true }; };
 
 // ---------------------------------------------------------------- passkeys (WebAuthn)
 // Identity Platform has no passkeys, so the portal runs WebAuthn itself: a verified passkey assertion (which

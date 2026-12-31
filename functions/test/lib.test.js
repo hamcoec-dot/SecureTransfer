@@ -96,3 +96,32 @@ test('quick send OTP helpers: format, leading zeros, normalization, auth mode ba
   assert.equal(L.codeMatches('004292', 'salt1', h), false);
   assert.equal(typeof sawLeadingZero, 'boolean');
 });
+
+test('sendAccessHash matches canonical base64url secrets and rejects invalid or non-canonical ones; sendLinkUrl formats prod/staging', async () => {
+  const { createHash, hkdfSync } = await import('node:crypto');
+  const raw = Buffer.alloc(24, 0x5a);
+  const secret = raw.toString('base64url');
+  const expectedAccess = Buffer.from(hkdfSync('sha256', raw, Buffer.alloc(32), 'HCEC Secure Transfer send access v1', 32)).toString('base64url');
+  const expectedHash = createHash('sha256').update(expectedAccess).digest('hex');
+  assert.equal(L.sendAccessHash(secret), expectedHash);
+  // Matches js/crypto.js sealSend / sendAccess derivation for the same passwordless secret.
+  const C = await import('../../js/crypto.js');
+  const webAccess = await C.sendAccess(secret, '', Buffer.alloc(16).toString('base64'), 1000);
+  assert.equal(L.sendAccessHash(secret), createHash('sha256').update(webAccess).digest('hex'));
+  // Rejects non-canonical trailing 'A', padding, non-base64url chars, non-zero trailing bits, and too-short secrets.
+  assert.throws(() => L.sendAccessHash(secret + 'A'));
+  assert.throws(() => L.sendAccessHash(secret + '='));
+  assert.throws(() => L.sendAccessHash(Buffer.alloc(25, 0x5a).toString('base64url').slice(0, -1) + 'B'));
+  assert.throws(() => L.sendAccessHash(Buffer.alloc(15, 0x5a).toString('base64url')));
+  assert.throws(() => L.sendAccessHash(''));
+  assert.throws(() => L.sendAccessHash(null));
+  // URL builder matches portal format for live and staging.
+  assert.equal(
+    L.sendLinkUrl('https://govotehamiltontn.gov/SecureTransfer/', false, 'id123', secret),
+    `https://govotehamiltontn.gov/SecureTransfer/#send-id123.${secret}`,
+  );
+  assert.equal(
+    L.sendLinkUrl('https://govotehamiltontn.gov/SecureTransfer/', true, 'id123', secret),
+    `https://govotehamiltontn.gov/SecureTransfer/?staging#send-id123.${secret}`,
+  );
+});

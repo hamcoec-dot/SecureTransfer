@@ -45,7 +45,7 @@ function warmSignInCheck() {
 const api = Object.fromEntries(['recordSignIn', 'invite', 'updateMember', 'removeUser', 'approveReset', 'replaceKey',
   'listFolders', 'createFolder', 'updateFolder', 'deleteFolder', 'recipients', 'finalizeUpload', 'getDownload', 'deleteFile',
   'addFileKeys', 'postMessage', 'openThread', 'createDropoff', 'dropoffStart', 'dropoffFinish', 'saveSettings',
-  'setRecoveryKey', 'exportLog', 'verifyLog', 'mailStatus', 'createSend', 'sendInfo', 'sendOtp', 'sendOpen', 'deleteSend',
+  'setRecoveryKey', 'exportLog', 'verifyLog', 'mailStatus', 'createSend', 'sendInfo', 'sendOtp', 'sendLink', 'sendOpen', 'deleteSend',
   'passkeyRegisterOptions', 'passkeyRegister', 'passkeyLoginOptions', 'passkeyLogin', 'passkeyList', 'passkeyDelete', 'passkeySetUnlock', 'requestPasswordEmail', 'resendInvite', 'setAdmin'].map((n) => [n, call(n)]));
 
 // ---------------------------------------------------------------- state
@@ -797,9 +797,22 @@ async function viewSends() {
     const mode = x.authMode || (x.hasPassword ? 'password' : 'none');
     const modeText = mode === 'otp' ? 'email code' : mode === 'password' ? 'password' : 'link only';
     const who = mode === 'otp' && x.recipientEmail ? ` · ${esc(x.recipientEmail)}` : '';
+    const locked = (x.failures || 0) >= 10 || (mode === 'otp' && (x.otpAttempts || 0) >= 5);
+    const stageChip = !used && !locked && mode === 'otp'
+      ? Number(x.otpTotalSent) > 0
+        ? '<span class="chip">Code requested</span>'
+        : Number(x.linkEmailSentAt) > 0
+          ? '<span class="chip">Link emailed</span>'
+          : ''
+      : '';
+    const statusHtml = used
+      ? '<span class="chip ok">Downloaded</span>'
+      : locked
+        ? '<span class="chip warn">Locked</span>'
+        : `<span class="chip ${l.cls}"><svg class="icon"><use href="#i-clock"/></svg>${l.txt}</span>${stageChip}`;
     out.push(`<tr><td><div class="fname">${esc(nm)}</div>${x.label && x.label !== nm ? `<div class="fmeta">${esc(x.label)}</div>` : ''}<div class="fmeta">${fmtWhen(x.createdAt)} · ${modeText}${who}</div></td>
       <td class="mono">${x.downloads} of ${x.maxDownloads}</td>
-      <td>${used ? '<span class="chip ok">Downloaded</span>' : `<span class="chip ${l.cls}"><svg class="icon"><use href="#i-clock"/></svg>${l.txt}</span>`}</td>
+      <td><div style="display:flex;flex-wrap:wrap;gap:6px">${statusHtml}</div></td>
       <td class="num"><button class="btn small danger" data-act="deletesend" data-id="${x.id}">Delete now</button></td></tr>`);
   }
   return `<div class="head"><div><div class="eyebrow">Send without an account</div><h1>Quick send</h1>
@@ -816,22 +829,24 @@ function randomPassword() {
 }
 
 async function newQuickSend(s) {
-  const ms = await api.mailStatus({}).catch(() => ({ configured: false, sendOtp: false }));
+  const ms = await api.mailStatus({}).catch(() => ({ configured: false, sendOtp: false, sendLink: false }));
   const otpReady = !!(ms?.configured && ms?.sendOtp);
+  const sendLinkReady = !!(otpReady && ms?.sendLink);
   const defaultMode = otpReady ? 'otp' : 'password';
   const defaultPw = randomPassword();
   const r = await dialog({ title: 'New quick send', ok: 'Encrypt and create link',
-    sub: 'You copy and send the link. Choose how the recipient proves it’s them before downloading.',
+    sub: 'Choose how the recipient proves it’s them before downloading.',
     body: `<div class="field"><label for="qs-file">File</label><input type="file" id="qs-file" name="file" required></div>
       <div class="field"><label for="label">What is it? (shown to them)</label><input name="label" id="label" maxlength="100" placeholder="For example: Your voter registration record"></div>
       <fieldset class="field" style="border:0;padding:0;margin:0"><legend style="font-weight:700;font-size:14px;margin-bottom:5px">How should they confirm it’s them?</legend>
         <div class="radios">
-          <label class="radio"><input type="radio" name="authMode" value="otp"${otpReady ? ' checked' : ' disabled'}><span><b>Email one-time code</b><small>${otpReady ? 'They click a button and we email them a 6-digit code. Only the code is emailed, never the link.' : 'Email codes aren’t enabled on this server yet.'}</small></span></label>
+          <label class="radio"><input type="radio" name="authMode" value="otp"${otpReady ? ' checked' : ' disabled'}><span><b>Email one-time code</b><small>${otpReady ? (sendLinkReady ? 'They click a button and we email them a 6-digit code. You can also have us email them the link separately.' : 'They click a button and we email them a 6-digit code. You copy and send the link.') : 'Email codes aren’t enabled on this server yet.'}</small></span></label>
           <label class="radio"><input type="radio" name="authMode" value="password"${!otpReady ? ' checked' : ''}><span><b>Separate password</b><small>Give them the password another way, for example by phone or text.</small></span></label>
           <label class="radio"><input type="radio" name="authMode" value="none"><span><b>Link only</b><small>Less safe: anyone with the link can download.</small></span></label>
         </div></fieldset>
       <div class="field" id="qs-email-field"><label for="qs-email">Recipient email</label><input id="qs-email" name="recipientEmail" type="email" autocomplete="off" placeholder="name@example.com">
-        <span class="hint">Used only to send the 6-digit code. Removed from the send after the final download.</span></div>
+        <span class="hint">${sendLinkReady ? 'Used to send the 6-digit code (and the link, if you tick the box below). Removed from the send after the final download.' : 'Used only to send the 6-digit code. Removed from the send after the final download.'}</span></div>
+      <label class="radio" id="qs-email-link-field"${sendLinkReady ? '' : ' hidden'}><input type="checkbox" id="qs-email-link" name="emailLink" value="1"${sendLinkReady ? ' checked' : ' disabled'}><span><b>Also email the link to the recipient for me</b><small>Sends the link right away. They’ll still need a separate 6-digit email code to download.</small></span></label>
       <div class="field" id="qs-pw-field"><label for="qs-pw">Password</label><div class="linkbox"><input id="qs-pw" name="pw" value="${defaultPw}" class="mono" autocomplete="off" pattern=".*\\S.*" title="Enter a password with at least one non-space character"></div>
         <span class="hint">Give this to the recipient separately from the link.</span></div>
       <div class="field"><label for="maxDownloads">Downloads allowed</label><select name="maxDownloads" id="maxDownloads"><option value="1" selected>1</option><option value="2">2</option><option value="5">5</option><option value="10">10</option></select></div>
@@ -840,10 +855,16 @@ async function newQuickSend(s) {
       const syncMode = () => {
         const m = form.querySelector('input[name="authMode"]:checked')?.value || defaultMode;
         const emailField = form.querySelector('#qs-email-field'), emailInput = form.querySelector('#qs-email');
+        const emailLinkField = form.querySelector('#qs-email-link-field'), emailLinkInput = form.querySelector('#qs-email-link');
         const pwField = form.querySelector('#qs-pw-field'), pwInput = form.querySelector('#qs-pw');
         const maxSel = form.querySelector('#maxDownloads'), opt10 = maxSel?.querySelector('option[value="10"]');
         const isOtp = m === 'otp', isPw = m === 'password';
         emailField.hidden = !isOtp; emailInput.disabled = !isOtp; emailInput.required = isOtp;
+        if (emailLinkField && emailLinkInput) {
+          const showLinkOpt = isOtp && sendLinkReady;
+          emailLinkField.hidden = !showLinkOpt;
+          emailLinkInput.disabled = !showLinkOpt;
+        }
         pwField.hidden = !isPw; pwInput.disabled = !isPw; pwInput.required = isPw;
         if (opt10) opt10.disabled = isOtp;
         if (isOtp && Number(maxSel.value) > 5) maxSel.value = '5';
@@ -854,6 +875,7 @@ async function newQuickSend(s) {
   if (!r) return;
   const authMode = r.authMode || defaultMode;
   const recipientEmail = authMode === 'otp' ? (r.recipientEmail || '').trim().toLowerCase() : '';
+  const shouldEmailLink = authMode === 'otp' && sendLinkReady && Array.isArray(r.emailLink) && r.emailLink.length > 0;
   const pw = authMode === 'password' ? (r.pw || '').trim() : '';
   const maxDownloads = authMode === 'otp' ? Math.min(5, Number(r.maxDownloads) || 1) : Number(r.maxDownloads) || 1;
   if (authMode === 'otp' && !/^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(recipientEmail)) {
@@ -884,10 +906,27 @@ async function newQuickSend(s) {
       accessHash: sealed.accessHash, salt: sealed.salt, iterations: sealed.iterations, authMode, hasPassword: authMode === 'password',
       ...(authMode === 'otp' ? { recipientEmail } : {}), label: r.label, maxDownloads, days: Number(r.days) }));
   } catch (err) { PG.hide(); return toast('Quick send stopped: ' + errText(err)); }
-  PG.hide();
+  let linkEmailSent = false, linkEmailErr = '';
+  if (shouldEmailLink) {
+    try {
+      PG.show('Emailing the link…', null, recipientEmail);
+      await api.sendLink({ id, secret: sealed.secret });
+      linkEmailSent = true;
+    } catch (err) {
+      linkEmailErr = errText(err);
+    } finally {
+      PG.hide();
+    }
+  } else {
+    PG.hide();
+  }
   const link = `${PORTAL_URL}${MODE === 'staging' ? '?staging' : ''}#send-${id}.${sealed.secret}`;
   const readySub = authMode === 'otp'
-    ? `Copy and send this link to ${esc(recipientEmail)}. When they click “Send me a code,” the portal emails them only the 6-digit code—never the link.`
+    ? linkEmailSent
+      ? `We emailed the link to ${esc(recipientEmail)}. They’ll click “Send me a code” to get a separate 6-digit code. You can also copy the link below—this is the only time it’s shown.`
+      : linkEmailErr
+        ? `The link was created, but emailing it to ${esc(recipientEmail)} failed (${esc(linkEmailErr)}). Copy and send this link yourself—this is the only time it’s shown.`
+        : `Copy and send this link to ${esc(recipientEmail)}. When they click “Send me a code,” the portal emails them only the 6-digit code—never the link.`
     : authMode === 'password'
       ? 'This is the only time the link is shown. The server doesn’t keep a copy, so copy it now and send the password separately.'
       : 'This is the only time the link is shown. Anyone with this link can download the file.';
@@ -956,7 +995,7 @@ function describe(e) {
     cleanup: 'automatic deletion', 'settings.change': 'changed settings', 'recovery.set': 'set up the recovery key', 'log.export': 'exported the log',
     'key.replace': 'set up a new encryption key', 'user.reset-approved': `approved a password reset for ${e.target}`, 'thread.open': `started private messages with ${e.target}`,
     'passkey.add': 'added a passkey', 'passkey.remove': `removed passkeys for ${e.target}`, 'passkey.signin': 'signed in with a passkey', 'passkey.unlock': 'let a passkey unlock files', 'password.email': 'asked for a password email', 'passkey.failed': 'failed a passkey sign-in',
-    'send.create': `created a quick send${e.target ? ` for ${e.target}` : ''}`, 'send.otp-sent': `emailed a download code to ${e.target}`, 'send.otp-mail-failed': `failed to email a download code to ${e.target}`, 'send.download': 'downloaded a quick send', 'send.bad-otp': `entered a wrong quick send code${e.target ? ` for ${e.target}` : ''}`, 'send.bad-password': 'entered a wrong quick send password', 'send.bad-access': 'used an invalid quick send link secret', 'send.delete': 'deleted a quick send',
+    'send.create': `created a quick send${e.target ? ` for ${e.target}` : ''}`, 'send.link-sent': `emailed the quick send link to ${e.target}`, 'send.link-mail-failed': `failed to email the quick send link to ${e.target}`, 'send.otp-sent': `emailed a download code to ${e.target}`, 'send.otp-mail-failed': `failed to email a download code to ${e.target}`, 'send.download': 'downloaded a quick send', 'send.bad-otp': `entered a wrong quick send code${e.target ? ` for ${e.target}` : ''}`, 'send.bad-password': 'entered a wrong quick send password', 'send.bad-access': 'used an invalid quick send link secret', 'send.delete': 'deleted a quick send',
   }[e.action] || e.action;
   return t + (e.note && !['file.share'].includes(e.action) ? ` (${e.note})` : '');
 }

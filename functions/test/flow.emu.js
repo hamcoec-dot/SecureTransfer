@@ -352,6 +352,99 @@ test('quick send OTP: replay blocked, multi-download resets cycle & cooldown, ex
   assert.ok((await actionsLogged()).some((e) => e.action === 'send.bad-otp' && e.file === sl.id && e.target === emailLock));
 });
 
+test('quick send link email: happy path, validation, auth, duplicate, lockout, mail failure rollback, non-otp & expired', async () => {
+  // Happy path: sends static-subject email with link (no code, ET expiry), marks linkEmailSentAt, audits without secret, OTP flow still works.
+  const email = 'link1@example.gov';
+  const { id, sealed } = await makeOtpSend(email, { label: 'Confidential Link Label', text: 'via link email' });
+  const initDoc = (await db.doc(`sends/${id}`).get()).data();
+  assert.equal(initDoc.linkEmailSentAt, 0);
+
+  // Non-admin & unauthenticated rejected.
+  await rejects(call('sendLink', { id, secret: sealed.secret }), 'UNAUTHENTICATED');
+  await rejects(call('sendLink', { id, secret: sealed.secret }, BOB), 'PERMISSION_DENIED');
+
+  // Wrong / non-canonical / malformed secrets rejected with INVALID_ARGUMENT, no mail sent, failures NOT bumped.
+  await rejects(call('sendLink', { id, secret: sealed.secret + 'A' }, ADMIN), 'INVALID_ARGUMENT');
+  await rejects(call('sendLink', { id, secret: 'short' }, ADMIN), 'INVALID_ARGUMENT');
+  await rejects(call('sendLink', { id, secret: 'A'.repeat(32) }, ADMIN), 'INVALID_ARGUMENT');
+  await rejects(call('sendLink', { id, secret: 12345 }, ADMIN), 'INVALID_ARGUMENT');
+  assert.equal((await mailsTo(email)).length, 0);
+  assert.equal((await db.doc(`sends/${id}`).get()).data().failures, 0);
+
+  // Happy path sendLink.
+  assert.deepEqual(await call('sendLink', { id, secret: sealed.secret }, ADMIN), { ok: true });
+  const afterSend = (await db.doc(`sends/${id}`).get()).data();
+  assert.ok(afterSend.linkEmailSentAt > 0);
+  const linkMails = await mailsTo(email);
+  assert.equal(linkMails.length, 1);
+  const m = linkMails[0];
+  assert.equal(m.subject, 'Hamilton County Election Commission sent you a file');
+  assert.ok(!m.subject.includes('Confidential Link Label'), 'label never in subject');
+  assert.ok(m.text.includes('Confidential Link Label'), 'optional label in body');
+  const expectedUrl = `https://govotehamiltontn.gov/SecureTransfer/#send-${id}.${sealed.secret}`;
+  assert.ok(m.text.includes(expectedUrl), 'exact link in body');
+  assert.ok(m.text.includes('Send me a code'), 'instructions to request code');
+  assert.ok(/\b(EST|EDT)\b/.test(m.text), 'expiry formatted in America/New_York');
+  assert.ok(!/\b\d{6}\b/.test(m.text.replace(expectedUrl, '')), 'no 6-digit code in link email');
+
+  // Audit records send.link-sent without leaking secret or full link.
+  const logs = (await actionsLogged()).filter((e) => e.file === id);
+  assert.ok(logs.some((e) => e.action === 'send.link-sent' && e.target === email));
+  for (const e of logs) assert.ok(!JSON.stringify(e).includes(sealed.secret), `secret leaked in audit ${e.action}`);
+
+  // Duplicate sendLink rejected.
+  await rejects(call('sendLink', { id, secret: sealed.secret }, ADMIN), 'ALREADY_EXISTS');
+  assert.equal((await mailsTo(email)).length, 1);
+
+  // Subsequent OTP + download still works end to end.
+  const info = await call('sendInfo', { id });
+  const access = await C.sendAccess(sealed.secret, '', info.salt, info.iterations);
+  await call('sendOtp', { id, access });
+  const code = extractOtp((await mailsTo(email)).at(-1));
+  const dl = await call('sendOpen', { id, access, otp: code });
+  const out = await C.openSend(sealed.secret, '', info.salt, info.iterations, { ...dl, ciphertext: await fetchBytes(dl.url) });
+  assert.equal(new TextDecoder().decode(out.data), 'via link email');
+
+  // Expired / exhausted rejected with NOT_FOUND.
+  await rejects(call('sendLink', { id, secret: sealed.secret }, ADMIN), 'NOT_FOUND');
+  const exp = await makeOtpSend('link-exp@example.gov');
+  await db.doc(`sends/${exp.id}`).update({ expiresAt: Timestamp.fromMillis(Date.now() - 1000) });
+  await rejects(call('sendLink', { id: exp.id, secret: exp.sealed.secret }, ADMIN), 'NOT_FOUND');
+  await call('deleteSend', { id: exp.id }, ADMIN);
+
+  // Locked-out send rejected with RESOURCE_EXHAUSTED (both failures >= 10 and otpAttempts >= 5).
+  const locked1 = await makeOtpSend('link-lock1@example.gov');
+  await db.doc(`sends/${locked1.id}`).update({ failures: 10 });
+  await rejects(call('sendLink', { id: locked1.id, secret: locked1.sealed.secret }, ADMIN), 'RESOURCE_EXHAUSTED');
+  await call('deleteSend', { id: locked1.id }, ADMIN);
+  const locked2 = await makeOtpSend('link-lock2@example.gov');
+  await db.doc(`sends/${locked2.id}`).update({ otpAttempts: 5 });
+  await rejects(call('sendLink', { id: locked2.id, secret: locked2.sealed.secret }, ADMIN), 'RESOURCE_EXHAUSTED');
+  await call('deleteSend', { id: locked2.id }, ADMIN);
+
+  // Mail failure rolls back linkEmailSentAt to 0 and audits send.link-mail-failed (without secret).
+  const failEmail = 'link-mailfail@example.gov';
+  const mf = await makeOtpSend(failEmail);
+  await rejects(call('sendLink', { id: mf.id, secret: mf.sealed.secret }, ADMIN), 'UNAVAILABLE');
+  assert.equal((await db.doc(`sends/${mf.id}`).get()).data().linkEmailSentAt, 0);
+  const mfLogs = (await actionsLogged()).filter((e) => e.file === mf.id);
+  assert.ok(mfLogs.some((e) => e.action === 'send.link-mail-failed' && e.target === failEmail));
+  for (const e of mfLogs) assert.ok(!JSON.stringify(e).includes(mf.sealed.secret), `secret leaked in audit ${e.action}`);
+  await call('deleteSend', { id: mf.id }, ADMIN);
+
+  // Non-otp (password & link-only) sends rejected with FAILED_PRECONDITION.
+  for (const [mode, pw] of [['password', 'pw-123'], ['none', '']]) {
+    const s = await C.sealSend(new TextEncoder().encode('x'), 'x.pdf', pw,
+      [{ id: 'admin1', publicJwk: K.admin1.publicJwk }, { id: 'recovery', publicJwk: K.recovery.publicJwk }], FAST);
+    const fid2 = C.b64url(crypto.getRandomValues(new Uint8Array(12)));
+    await put(`sends/admin1/${fid2}`, s.ciphertext);
+    const { id: nid } = await call('createSend', { fileId: fid2, name: s.name, sha256: s.sha256, size: 1, keys: s.keys, ext: 'pdf',
+      accessHash: s.accessHash, salt: s.salt, iterations: s.iterations, authMode: mode, hasPassword: mode === 'password', days: 7 }, ADMIN);
+    await rejects(call('sendLink', { id: nid, secret: s.secret }, ADMIN), 'FAILED_PRECONDITION');
+    await call('deleteSend', { id: nid }, ADMIN);
+  }
+});
+
 test('quick send OTP: mail failure rolls back all 6 fields, audits failure; legacy doc & cleanup work', async () => {
   const email = 'otp-mailfail@example.gov';
   const { id, sealed } = await makeOtpSend(email);
@@ -618,7 +711,7 @@ test('administrators: staff can be made one and back; at once; never zero, never
   assert.equal((await db.doc(`users/${uid}`).get()).data().admin, true);
   assert.match((await mailsTo(email)).at(-1).subject, /now an administrator/);
   assert.ok((await mailsTo('admin1@example.gov')).some((m) => /administrator change/.test(m.subject)));
-  assert.deepEqual(await call('mailStatus', {}, ERIN), { configured: true, sendOtp: true });
+  assert.deepEqual(await call('mailStatus', {}, ERIN), { configured: true, sendOtp: true, sendLink: true });
   await rejects(call('setAdmin', { uid: 'admin1', admin: false }, ADMIN), 'FAILED_PRECONDITION'); // not yourself
 
   // Removed: refused at once, even with a sign-in that still says administrator.
