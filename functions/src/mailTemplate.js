@@ -20,9 +20,12 @@ export function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-/** Strip CR/LF from email header values to prevent header injection. */
+/** Strip Bidi controls and collapse CR/LF and other control characters to prevent header injection/spoofing. */
 export function cleanSubject(value) {
-  return String(value ?? '').replace(/[\r\n]+/g, ' ').trim();
+  return String(value ?? '')
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' ')
+    .trim();
 }
 
 /** Allow only valid https:// URLs without control characters or embedded credentials. */
@@ -51,8 +54,8 @@ function renderButton(label, url) {
   return (
     '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:22px 0 18px 0;">' +
       '<tr>' +
-        '<td align="center" bgcolor="#1e3a8a" style="background-color:#1e3a8a;border-radius:6px;">' +
-          `<a href="${safeHref}" style="display:inline-block;padding:12px 22px;font-family:${FONT_UI};font-size:15px;font-weight:700;line-height:1.2;color:#ffffff;text-decoration:none;border-radius:6px;">${escapeHtml(label)}</a>` +
+        '<td align="center" bgcolor="#1e3a8a" style="background-color:#1e3a8a;border-radius:6px;mso-padding-alt:12px 22px;">' +
+          `<a href="${safeHref}" style="display:inline-block;padding:12px 22px;font-family:${FONT_UI};font-size:15px;font-weight:700;line-height:1.2;color:#ffffff;text-decoration:none;border-radius:6px;border:1px solid #1e3a8a;">${escapeHtml(label)}</a>` +
         '</td>' +
       '</tr>' +
     '</table>'
@@ -93,7 +96,7 @@ function renderInfoBox(rows) {
 }
 
 /** Wrap pre-escaped body HTML inside the HCEC Secure Transfer email shell. */
-export function renderEmail({ subject, preheader, heading, bodyHtml, staging = false }) {
+export function renderEmail({ subject, preheader, heading, bodyHtml = '', staging = false }) {
   const safeTitle = escapeHtml(cleanSubject(subject));
   const safePreheader = escapeHtml(cleanSubject(preheader || heading || subject));
   const safeHeading = escapeHtml(cleanSubject(heading || subject));
@@ -120,13 +123,14 @@ export function renderEmail({ subject, preheader, heading, bodyHtml, staging = f
       '<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" bgcolor="#f4f6fb" style="background-color:#f4f6fb;">' +
         '<tr>' +
           '<td align="center" style="padding:24px 12px;">' +
+            '<!--[if mso]><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="560" align="center"><tr><td><![endif]-->' +
             '<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width:560px;background-color:#ffffff;border:1px solid #d9e0ee;border-radius:10px;border-collapse:separate;overflow:hidden;">' +
               '<tr>' +
                 '<td bgcolor="#13286b" style="padding:18px 28px;background-color:#13286b;">' +
                   '<table role="presentation" cellpadding="0" cellspacing="0" border="0">' +
                     '<tr>' +
                       '<td valign="middle" style="padding:0 12px 0 0;">' +
-                        `<img src="${escapeHtml(SEAL_URL)}" alt="Hamilton County Election Commission seal" width="38" height="38" style="display:block;width:38px;height:38px;border:0;border-radius:50%;background-color:#002147;">` +
+                        `<img src="${escapeHtml(SEAL_URL)}" alt="HCEC" width="38" height="38" style="display:block;width:38px;height:38px;border:0;border-radius:50%;background-color:#002147;color:#ffffff;font-size:10px;font-weight:700;line-height:38px;text-align:center;">` +
                       '</td>' +
                       '<td valign="middle">' +
                         `<div style="font-family:${FONT_UI};font-size:16px;font-weight:800;line-height:1.2;color:#ffffff;letter-spacing:0.01em;">Secure Transfer</div>` +
@@ -143,7 +147,7 @@ export function renderEmail({ subject, preheader, heading, bodyHtml, staging = f
               '<tr>' +
                 '<td style="padding:28px 28px 24px 28px;">' +
                   `<h2 style="margin:0 0 14px 0;font-family:${FONT_UI};font-size:20px;font-weight:800;line-height:1.3;color:#0f172a;">${safeHeading}</h2>` +
-                  bodyHtml +
+                  String(bodyHtml ?? '') +
                 '</td>' +
               '</tr>' +
               '<tr>' +
@@ -154,6 +158,7 @@ export function renderEmail({ subject, preheader, heading, bodyHtml, staging = f
                 '</td>' +
               '</tr>' +
             '</table>' +
+            '<!--[if mso]></td></tr></table><![endif]-->' +
           '</td>' +
         '</tr>' +
       '</table>' +
@@ -169,7 +174,8 @@ function stagingTextPrefix(staging) {
 /** General portal alert / notification email. */
 export function notificationEmail({ subject, body, portalUrl, staging = false }) {
   const finalSubject = cleanSubject(subject);
-  const heading = finalSubject.replace(/^Secure Transfer:\s*/, '') || finalSubject;
+  const stripped = finalSubject.replace(/^Secure Transfer:\s*/, '');
+  const heading = stripped ? stripped[0].toUpperCase() + stripped.slice(1) : finalSubject;
   const bodyStr = String(body ?? '').trim();
   const safePortalUrl = safeHttpsUrl(portalUrl);
   const preheader = bodyStr.replace(/\s+/g, ' ').slice(0, 140) || heading;

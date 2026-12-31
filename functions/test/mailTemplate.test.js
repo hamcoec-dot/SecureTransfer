@@ -31,11 +31,14 @@ function assertShell(html, { staging = false } = {}) {
   assert.ok(html.includes('#13286b'));
   assert.ok(html.includes('#f0b25c'));
   assert.ok(html.includes('#eef2fa'));
+  assert.ok(html.includes('<!--[if mso]><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="560" align="center"><tr><td><![endif]-->'));
+  assert.ok(html.includes('<!--[if mso]></td></tr></table><![endif]-->'));
   assert.ok(html.includes(`src="${SEAL_URL}"`));
-  assert.ok(html.includes('alt="Hamilton County Election Commission seal"'));
+  assert.ok(html.includes('alt="HCEC"'));
   assert.ok(html.includes('width="38" height="38"'));
   assert.ok(html.includes('border-radius:50%'));
   assert.ok(html.includes('#002147'));
+  assert.ok(html.includes('color:#ffffff;font-size:10px;font-weight:700;line-height:38px;text-align:center;'));
   assert.ok(html.includes('<strong style="color:#13286b">Hamilton County Election Commission</strong> &middot; Secure Transfer'));
   assert.ok(html.includes(FOOTER_ADDRESS));
   assert.ok(html.includes('href="tel:+14232098683"'));
@@ -63,6 +66,9 @@ test('escapeHtml, cleanSubject, and safeHttpsUrl sanitize untrusted inputs', () 
 
   assert.equal(cleanSubject('Hello\r\nBcc: evil@example.com\nNext'), 'Hello Bcc: evil@example.com Next');
   assert.equal(cleanSubject('  Trim\rMe  '), 'Trim Me');
+  assert.equal(cleanSubject('A\u0000B\u0085C\u2028D\u2029E'), 'A B C D E');
+  assert.equal(cleanSubject('Report\u202e.fdp\u200e\u200f\u2066!\u2069'), 'Report.fdp!');
+  assert.equal(cleanSubject('You’re invited · “Test” — OK'), 'You’re invited · “Test” — OK');
   assert.equal(cleanSubject(undefined), '');
 
   assert.equal(safeHttpsUrl(PORTAL), PORTAL);
@@ -106,6 +112,12 @@ test('renderEmail escapes title, preheader, and heading and toggles staging bann
   assert.ok(!html.includes('\n'));
   // Ensure no broken double-quoted style attributes from font-family
   assert.ok(!html.includes('font-family:"'));
+
+  // Omitting or passing null bodyHtml never renders literal "undefined"/"null".
+  const omitted = renderEmail({ subject: 'Test', heading: 'Test' });
+  assert.ok(omitted.includes('</h2></td>'), 'omitted bodyHtml renders empty string');
+  const nulled = renderEmail({ subject: 'Test', heading: 'Test', bodyHtml: null });
+  assert.ok(nulled.includes('</h2></td>'), 'null bodyHtml renders empty string');
 });
 
 test('notificationEmail: strips prefix from heading only, converts newlines after escaping, checks staging', () => {
@@ -122,8 +134,19 @@ test('notificationEmail: strips prefix from heading only, converts newlines afte
   assert.ok(h2.startsWith('New file in &quot;&lt;script&gt;'));
   assert.ok(prod.html.includes('Line 1 &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&lt;img src=x onerror=alert(&#39;1&#39;)&gt;&amp;<br>Line 2 &amp; more<br>Line 3'));
   assert.ok(prod.html.includes(`href="${PORTAL}"`));
+  assert.ok(prod.html.includes('mso-padding-alt:12px 22px;'), 'Outlook button padding rule present');
   assert.ok(prod.html.includes('Open Secure Transfer'));
   assert.ok(prod.text.includes(PORTAL));
+
+  // Lowercase text after "Secure Transfer: " is capitalized in inner <h2> while header subject stays unchanged.
+  const lower = notificationEmail({
+    subject: 'Secure Transfer: a file is ready for you',
+    body: 'Check your folder.',
+    portalUrl: PORTAL,
+    staging: false,
+  });
+  assert.equal(lower.subject, 'Secure Transfer: a file is ready for you');
+  assert.equal(lower.html.match(/<h2[^>]*>(.*?)<\/h2>/)?.[1], 'A file is ready for you');
 
   const stg = notificationEmail({ subject: 'Secure Transfer: Test', body: 'Hi', portalUrl: 'javascript:alert(1)', staging: true });
   assertShell(stg.html, { staging: true });

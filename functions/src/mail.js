@@ -1,6 +1,7 @@
 // Email alerts. The SMTP connection string lives in Secret Manager (secret SMTP_URL), never in the repo, e.g.
 // smtps://user:app-password@smtp.gmail.com:465 . Set it to "none" to turn alerts off.
 import { defineSecret } from 'firebase-functions/params';
+import { cleanSubject } from './mailTemplate.js';
 
 export const SMTP_URL = defineSecret('SMTP_URL');
 const FROM = 'Hamilton County Election Commission <noreply@govotehamiltontn.gov>';
@@ -17,7 +18,7 @@ export function mailConfigured() {
 }
 export async function sendMail(to, subject, text, html) {
   if (!mailConfigured()) return false;
-  const safeSubject = String(subject ?? '').replace(/[\r\n]+/g, ' ').trim();
+  const safeSubject = cleanSubject(subject);
   if (STUB) {
     if (String(to).includes('mailfail')) throw new Error('stub: send failed');
     const { getFirestore } = await import('firebase-admin/firestore');
