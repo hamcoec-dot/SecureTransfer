@@ -1,5 +1,5 @@
 // Pure helpers shared by the functions. No Firebase imports here, so they test without emulators.
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 
 export const DAY_MS = 864e5;
 export const ALLOWED_DAYS = [1, 7, 14, 30, 60, 90, 180];
@@ -104,3 +104,9 @@ export function cleanText(s, max) {
   return String(s ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
 }
 export function isEmail(s) { return /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(String(s || '')); }
+
+/** Quick send email one-time codes: 6 digits (leading zeros kept), hashed with salt like drop-off codes. */
+export function newOtpCode() { return String(randomInt(0, 1e6)).padStart(6, '0'); }
+export function normalizeOtp(code) { return String(code ?? '').replace(/\D/g, ''); }
+export function isOtpCode(code) { return /^\d{6}$/.test(String(code ?? '')); }
+export function sendAuthMode(d) { return d?.authMode || (d?.hasPassword ? 'password' : 'none'); }

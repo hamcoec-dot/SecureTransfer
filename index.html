@@ -26,7 +26,7 @@
 <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
 <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
 <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
-<script type="module" src="js/app.js?v=13"></script>
+<script type="module" src="js/app.js?v=14"></script>
 </head>
 <body>
 <a class="sr" href="#" id="skip">Skip to main content</a>
@@ -138,6 +138,15 @@
       <p class="fine" id="send-about">Checking the link…</p>
       <div class="field" id="send-pass-field" hidden><label for="send-pass">Password</label>
         <input id="send-pass" type="password" autocomplete="off"><span class="hint">The Election Commission gave you this separately from the link.</span></div>
+      <div class="form" id="send-otp-box" hidden>
+        <button class="btn" type="button" id="send-otp-btn" style="justify-content:center">Send me a code</button>
+        <p class="fine" id="send-otp-status" aria-live="polite" role="status"></p>
+        <div class="field">
+          <label for="send-otp-code">6-digit code from your email</label>
+          <span class="hint" id="send-otp-hint">Click the button above, then enter the code sent to your email. It expires in 10 minutes.</span>
+          <input id="send-otp-code" class="code-input" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" aria-describedby="send-otp-hint">
+        </div>
+      </div>
       <p class="field-error" id="err-send" role="alert"></p>
       <button class="btn primary" type="submit" id="send-btn" style="justify-content:center" disabled>Download</button>
       <p class="fine" id="send-status" role="status"></p>

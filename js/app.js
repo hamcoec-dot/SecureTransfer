@@ -45,7 +45,7 @@ function warmSignInCheck() {
 const api = Object.fromEntries(['recordSignIn', 'invite', 'updateMember', 'removeUser', 'approveReset', 'replaceKey',
   'listFolders', 'createFolder', 'updateFolder', 'deleteFolder', 'recipients', 'finalizeUpload', 'getDownload', 'deleteFile',
   'addFileKeys', 'postMessage', 'openThread', 'createDropoff', 'dropoffStart', 'dropoffFinish', 'saveSettings',
-  'setRecoveryKey', 'exportLog', 'verifyLog', 'mailStatus', 'createSend', 'sendInfo', 'sendOpen', 'deleteSend',
+  'setRecoveryKey', 'exportLog', 'verifyLog', 'mailStatus', 'createSend', 'sendInfo', 'sendOtp', 'sendOpen', 'deleteSend',
   'passkeyRegisterOptions', 'passkeyRegister', 'passkeyLoginOptions', 'passkeyLogin', 'passkeyList', 'passkeyDelete', 'passkeySetUnlock', 'requestPasswordEmail', 'resendInvite', 'setAdmin'].map((n) => [n, call(n)]));
 
 // ---------------------------------------------------------------- state
@@ -794,7 +794,10 @@ async function viewSends() {
     if (x.keys?.[S.user.uid]) { try { const k = await C.unwrapFileKey(x.keys[S.user.uid], S.user.uid, S.privateKey); nm = await C.decryptText(k, x.name, 'file name v1'); } catch {} }
     const l = left(tsMs(x.expiresAt));
     const used = x.downloads >= x.maxDownloads;
-    out.push(`<tr><td><div class="fname">${esc(nm)}</div>${x.label && x.label !== nm ? `<div class="fmeta">${esc(x.label)}</div>` : ''}<div class="fmeta">${fmtWhen(x.createdAt)}${x.hasPassword ? ' · password' : ''}</div></td>
+    const mode = x.authMode || (x.hasPassword ? 'password' : 'none');
+    const modeText = mode === 'otp' ? 'email code' : mode === 'password' ? 'password' : 'link only';
+    const who = mode === 'otp' && x.recipientEmail ? ` · ${esc(x.recipientEmail)}` : '';
+    out.push(`<tr><td><div class="fname">${esc(nm)}</div>${x.label && x.label !== nm ? `<div class="fmeta">${esc(x.label)}</div>` : ''}<div class="fmeta">${fmtWhen(x.createdAt)} · ${modeText}${who}</div></td>
       <td class="mono">${x.downloads} of ${x.maxDownloads}</td>
       <td>${used ? '<span class="chip ok">Downloaded</span>' : `<span class="chip ${l.cls}"><svg class="icon"><use href="#i-clock"/></svg>${l.txt}</span>`}</td>
       <td class="num"><button class="btn small danger" data-act="deletesend" data-id="${x.id}">Delete now</button></td></tr>`);
@@ -813,16 +816,46 @@ function randomPassword() {
 }
 
 async function newQuickSend(s) {
-  const pw = randomPassword();
+  const ms = await api.mailStatus({}).catch(() => ({ configured: false, sendOtp: false }));
+  const otpReady = !!(ms?.configured && ms?.sendOtp);
+  const defaultMode = otpReady ? 'otp' : 'password';
+  const defaultPw = randomPassword();
   const r = await dialog({ title: 'New quick send', ok: 'Encrypt and create link',
-    sub: 'The recipient gets a link. Give them the password another way, for example by phone or text.',
+    sub: 'You copy and send the link. Choose how the recipient proves it’s them before downloading.',
     body: `<div class="field"><label for="qs-file">File</label><input type="file" id="qs-file" name="file" required></div>
       <div class="field"><label for="label">What is it? (shown to them)</label><input name="label" id="label" maxlength="100" placeholder="For example: Your voter registration record"></div>
-      <div class="field"><label for="qs-pw">Password</label><div class="linkbox"><input id="qs-pw" name="pw" value="${pw}" class="mono" autocomplete="off"></div>
-        <span class="hint">Clear it to send with the link alone (less safe: anyone with the link can download).</span></div>
+      <fieldset class="field" style="border:0;padding:0;margin:0"><legend style="font-weight:700;font-size:14px;margin-bottom:5px">How should they confirm it’s them?</legend>
+        <div class="radios">
+          <label class="radio"><input type="radio" name="authMode" value="otp"${otpReady ? ' checked' : ' disabled'}><span><b>Email one-time code</b><small>${otpReady ? 'They click a button and we email them a 6-digit code. Only the code is emailed, never the link.' : 'Email codes aren’t enabled on this server yet.'}</small></span></label>
+          <label class="radio"><input type="radio" name="authMode" value="password"${!otpReady ? ' checked' : ''}><span><b>Separate password</b><small>Give them the password another way, for example by phone or text.</small></span></label>
+          <label class="radio"><input type="radio" name="authMode" value="none"><span><b>Link only</b><small>Less safe: anyone with the link can download.</small></span></label>
+        </div></fieldset>
+      <div class="field" id="qs-email-field"><label for="qs-email">Recipient email</label><input id="qs-email" name="recipientEmail" type="email" autocomplete="off" placeholder="name@example.com">
+        <span class="hint">Used only to send the 6-digit code. Removed from the send after the final download.</span></div>
+      <div class="field" id="qs-pw-field"><label for="qs-pw">Password</label><div class="linkbox"><input id="qs-pw" name="pw" value="${defaultPw}" class="mono" autocomplete="off"></div>
+        <span class="hint">Give this to the recipient separately from the link.</span></div>
       <div class="field"><label for="maxDownloads">Downloads allowed</label><select name="maxDownloads" id="maxDownloads"><option value="1" selected>1</option><option value="2">2</option><option value="5">5</option><option value="10">10</option></select></div>
-      <div class="field"><label for="days">Delete after</label>${daySelect('days', Math.min(7, s.maxDays), s.maxDays)}</div>` });
+      <div class="field"><label for="days">Delete after</label>${daySelect('days', Math.min(7, s.maxDays), s.maxDays)}</div>`,
+    onOpen(form) {
+      const syncMode = () => {
+        const m = form.querySelector('input[name="authMode"]:checked')?.value || defaultMode;
+        const emailField = form.querySelector('#qs-email-field'), emailInput = form.querySelector('#qs-email');
+        const pwField = form.querySelector('#qs-pw-field'), pwInput = form.querySelector('#qs-pw');
+        const maxSel = form.querySelector('#maxDownloads'), opt10 = maxSel?.querySelector('option[value="10"]');
+        const isOtp = m === 'otp', isPw = m === 'password';
+        emailField.hidden = !isOtp; emailInput.disabled = !isOtp; emailInput.required = isOtp;
+        pwField.hidden = !isPw; pwInput.disabled = !isPw; pwInput.required = isPw;
+        if (opt10) opt10.disabled = isOtp;
+        if (isOtp && Number(maxSel.value) > 5) maxSel.value = '5';
+      };
+      form.querySelectorAll('input[name="authMode"]').forEach((el) => el.addEventListener('change', syncMode));
+      syncMode();
+    } });
   if (!r) return;
+  const authMode = r.authMode || defaultMode;
+  const recipientEmail = authMode === 'otp' ? (r.recipientEmail || '').trim().toLowerCase() : '';
+  const pw = authMode === 'password' ? (r.pw || '').trim() : '';
+  const maxDownloads = authMode === 'otp' ? Math.min(5, Number(r.maxDownloads) || 1) : Number(r.maxDownloads) || 1;
   const file = document.getElementById('qs-file').files[0];
   if (!file) return toast('Choose a file.');
   if (file.size > MAX || !ALLOWED.includes(extOf(file.name))) return toast('Files must be under 2 GB and a document, spreadsheet, image, text or zip file.');
@@ -833,7 +866,7 @@ async function newQuickSend(s) {
     const [rec, mine] = await Promise.all([getDoc(doc(db, 'settings/recovery')), getDoc(doc(db, `publicKeys/${S.user.uid}`))]);
     if (!rec.exists()) { PG.hide(); return toast('Create the recovery key in Settings first.'); }
     PG.show(`Encrypting ${file.name}`, 0, sub);
-    sealed = await C.sealSend(file, file.name, r.pw.trim(),
+    sealed = await C.sealSend(file, file.name, pw,
       [{ id: S.user.uid, publicJwk: mine.data().jwk }, { id: 'recovery', publicJwk: rec.data().jwk }], undefined,
       (p) => PG.show(`Encrypting ${file.name}`, p, sub));
     fileId = C.b64url(crypto.getRandomValues(new Uint8Array(15)));
@@ -842,14 +875,19 @@ async function newQuickSend(s) {
     await new Promise((res, rej) => task.on('state_changed', (x) => PG.show(`Uploading ${file.name}`, x.bytesTransferred / x.totalBytes, sub), rej, res));
     PG.show('Creating the link…', null, sub);
     ({ id } = await api.createSend({ fileId, name: sealed.name, sha256: sealed.sha256, size: file.size, keys: sealed.keys, ext: extOf(file.name),
-    accessHash: sealed.accessHash, salt: sealed.salt, iterations: sealed.iterations, hasPassword: !!r.pw.trim(), label: r.label,
-    maxDownloads: Number(r.maxDownloads), days: Number(r.days) }));
+      accessHash: sealed.accessHash, salt: sealed.salt, iterations: sealed.iterations, authMode, hasPassword: authMode === 'password',
+      ...(authMode === 'otp' ? { recipientEmail } : {}), label: r.label, maxDownloads, days: Number(r.days) }));
   } catch (err) { PG.hide(); return toast('Quick send stopped: ' + errText(err)); }
   PG.hide();
   const link = `${PORTAL_URL}${MODE === 'staging' ? '?staging' : ''}#send-${id}.${sealed.secret}`;
-  await dialog({ title: 'Link ready', ok: 'Done', cancel: '', sub: 'This is the only time the link is shown. The server doesn’t keep a copy, so copy it now.',
+  const readySub = authMode === 'otp'
+    ? `Copy and send this link to ${esc(recipientEmail)}. When they click “Send me a code,” the portal emails them only the 6-digit code—never the link.`
+    : authMode === 'password'
+      ? 'This is the only time the link is shown. The server doesn’t keep a copy, so copy it now and send the password separately.'
+      : 'This is the only time the link is shown. Anyone with this link can download the file.';
+  await dialog({ title: 'Link ready', ok: 'Done', cancel: '', sub: readySub,
     body: `<div class="field"><label for="ql">Link</label><div class="linkbox"><input id="ql" readonly value="${esc(link)}"><button class="btn small" type="button" data-copy="ql">Copy</button></div></div>
-      ${r.pw.trim() ? `<div class="field"><label for="qp">Password (send separately)</label><div class="linkbox"><input id="qp" readonly class="mono" value="${esc(r.pw.trim())}"><button class="btn small" type="button" data-copy="qp">Copy</button></div></div>` : ''}` });
+      ${authMode === 'password' && pw ? `<div class="field"><label for="qp">Password (send separately)</label><div class="linkbox"><input id="qp" readonly class="mono" value="${esc(pw)}"><button class="btn small" type="button" data-copy="qp">Copy</button></div></div>` : ''}` });
   if (S.route === 'sends') await render(true); else location.hash = 'sends';
 }
 
@@ -912,6 +950,7 @@ function describe(e) {
     cleanup: 'automatic deletion', 'settings.change': 'changed settings', 'recovery.set': 'set up the recovery key', 'log.export': 'exported the log',
     'key.replace': 'set up a new encryption key', 'user.reset-approved': `approved a password reset for ${e.target}`, 'thread.open': `started private messages with ${e.target}`,
     'passkey.add': 'added a passkey', 'passkey.remove': `removed passkeys for ${e.target}`, 'passkey.signin': 'signed in with a passkey', 'passkey.unlock': 'let a passkey unlock files', 'password.email': 'asked for a password email', 'passkey.failed': 'failed a passkey sign-in',
+    'send.create': `created a quick send${e.target ? ` for ${e.target}` : ''}`, 'send.otp-sent': `emailed a download code to ${e.target}`, 'send.otp-mail-failed': `failed to email a download code to ${e.target}`, 'send.download': 'downloaded a quick send', 'send.bad-otp': `entered a wrong quick send code${e.target ? ` for ${e.target}` : ''}`, 'send.bad-password': 'entered a wrong quick send password', 'send.bad-access': 'used an invalid quick send link secret', 'send.delete': 'deleted a quick send',
   }[e.action] || e.action;
   return t + (e.note && !['file.share'].includes(e.action) ? ` (${e.note})` : '');
 }
@@ -1243,37 +1282,96 @@ $('#f-drop').addEventListener('submit', async (e) => {
 if (isPublicLink()) showPublicLink();
 
 // ---------------------------------------------------------------- quick send: recipient page (no account)
-let sendMeta = null;
+let sendMeta = null, otpTimer = null, otpCooldownUntil = 0, otpRemainingSends = null;
+function clearOtpTimer() { if (otpTimer) { clearInterval(otpTimer); otpTimer = null; } }
+function updateOtpBtn() {
+  const btn = $('#send-otp-btn');
+  if (!btn || !sendMeta) return;
+  if (sendMeta.remaining <= 0) { btn.disabled = true; btn.textContent = 'Send me a code'; clearOtpTimer(); return; }
+  if (otpRemainingSends === 0) { btn.disabled = true; btn.textContent = 'No more codes available'; clearOtpTimer(); return; }
+  const leftSec = Math.ceil((otpCooldownUntil - Date.now()) / 1000);
+  if (leftSec > 0) { btn.disabled = true; btn.textContent = `Resend code (${leftSec}s)`; }
+  else { btn.disabled = false; btn.textContent = otpRemainingSends === null ? 'Send me a code' : 'Resend code'; clearOtpTimer(); }
+}
+function startOtpCooldown(seconds = 60) {
+  clearOtpTimer();
+  otpCooldownUntil = Date.now() + seconds * 1000;
+  updateOtpBtn();
+  otpTimer = setInterval(updateOtpBtn, 1000);
+}
 async function showSendPage() {
+  clearOtpTimer(); otpCooldownUntil = 0; otpRemainingSends = null; sendMeta = null;
   $('#app').hidden = true; $('#signin').hidden = true; $('#dropoff').hidden = true; $('#sendpage').hidden = false;
+  $('#err-send').textContent = ''; $('#send-status').textContent = ''; $('#send-otp-status').textContent = '';
+  $('#send-otp-code').value = ''; $('#send-pass').value = '';
+  $('#send-pass-field').hidden = true; $('#send-otp-box').hidden = true; $('#send-btn').disabled = true;
+  $('#send-otp-btn').disabled = false; $('#send-otp-btn').textContent = 'Send me a code';
   const [id, secret] = location.hash.replace('#send-', '').split('.');
   if (!id || !secret) { $('#send-about').textContent = 'This link is not complete. Copy the whole link, including everything after the # sign.'; return; }
   try {
     sendMeta = await api.sendInfo({ id });
+    const mode = sendMeta.authMode || (sendMeta.hasPassword ? 'password' : 'none');
+    sendMeta.authMode = mode;
     $('#send-about').innerHTML = `${sendMeta.label ? `<b>${esc(sendMeta.label)}</b><br>` : ''}${fmtSize(sendMeta.size)} · ` +
       `${sendMeta.remaining === 1 ? 'can be downloaded once' : `${sendMeta.remaining} downloads left`} · available until ${fmtDate(sendMeta.expiresAt)}`;
-    $('#send-pass-field').hidden = !sendMeta.hasPassword;
+    $('#send-pass-field').hidden = mode !== 'password';
+    $('#send-otp-box').hidden = mode !== 'otp';
     $('#send-btn').disabled = false;
-    if (sendMeta.hasPassword) $('#send-pass').focus();
+    if (mode === 'password') $('#send-pass').focus();
+    else if (mode === 'otp') $('#send-otp-btn').focus();
   } catch (err) {
     $('#send-about').textContent = errText(err);
   }
 }
+$('#send-otp-btn').addEventListener('click', async () => {
+  if (!sendMeta || sendMeta.authMode !== 'otp' || sendMeta.remaining <= 0) return;
+  const [id, secret] = location.hash.replace('#send-', '').split('.');
+  if (!id || !secret) return;
+  const err = $('#err-send'), otpStatus = $('#send-otp-status');
+  err.textContent = '';
+  try {
+    $('#send-otp-btn').disabled = true;
+    $('#send-otp-btn').textContent = 'Sending code…';
+    const access = await C.sendAccess(secret, '', sendMeta.salt, sendMeta.iterations);
+    const r = await api.sendOtp({ id, access });
+    otpRemainingSends = r.remainingSends;
+    const leftTxt = r.remainingSends === 0
+      ? 'No more codes can be sent for this download.'
+      : `${r.remainingSends} resend${r.remainingSends === 1 ? '' : 's'} left for this download.`;
+    otpStatus.textContent = `Code sent. Check your email — it expires in 10 minutes. ${leftTxt}`;
+    startOtpCooldown(r.cooldownSeconds || 60);
+    $('#send-otp-code').focus();
+  } catch (ex) {
+    otpStatus.textContent = '';
+    err.textContent = errText(ex);
+    updateOtpBtn();
+  }
+});
 $('#f-send').addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (!sendMeta) return;
+  if (!sendMeta || sendMeta.remaining <= 0) return;
   const [id, secret] = location.hash.replace('#send-', '').split('.');
-  const pw = sendMeta.hasPassword ? $('#send-pass').value : '';
+  const mode = sendMeta.authMode || (sendMeta.hasPassword ? 'password' : 'none');
+  const pw = mode === 'password' ? $('#send-pass').value : '';
+  const otp = mode === 'otp' ? $('#send-otp-code').value.replace(/\D/g, '') : '';
   const status = $('#send-status'), err = $('#err-send');
   err.textContent = '';
-  if (sendMeta.hasPassword && !pw) { err.textContent = 'Enter the password.'; return; }
+  if (mode === 'password' && !pw) { err.textContent = 'Enter the password.'; return; }
+  if (mode === 'otp' && !/^\d{6}$/.test(otp)) { err.textContent = 'Enter the 6-digit code from the email.'; return; }
   try {
     $('#send-btn').disabled = true;
     const sub = fmtSize(sendMeta.size);
     status.textContent = '';
-    PG.show(sendMeta.hasPassword ? 'Checking the password…' : 'Checking the link…', null, sub);
+    PG.show(mode === 'password' ? 'Checking the password…' : mode === 'otp' ? 'Checking the code…' : 'Checking the link…', null, sub);
     const access = await C.sendAccess(secret, pw, sendMeta.salt, sendMeta.iterations);
-    const r = await api.sendOpen({ id, access });
+    const r = await api.sendOpen({ id, access, ...(mode === 'otp' ? { otp } : {}) });
+    sendMeta.remaining -= 1;
+    if (mode === 'otp') {
+      $('#send-otp-code').value = '';
+      clearOtpTimer(); otpCooldownUntil = 0; otpRemainingSends = null;
+      $('#send-otp-status').textContent = sendMeta.remaining > 0 ? 'Request a new code for the next download.' : '';
+      updateOtpBtn();
+    }
     PG.show('Downloading and decrypting', 0, sub);
     const out = await streamDownload(r.url, 'The download didn\u2019t finish. Reload the page and try again.', (rd, write, total) =>
       C.openSendStream(secret, pw, sendMeta.salt, sendMeta.iterations, { name: r.name, sha256: r.sha256 }, rd, write,
@@ -1281,11 +1379,11 @@ $('#f-send').addEventListener('submit', async (e) => {
     PG.hide();
     saveBlob(out.blob, out.fileName);
     status.innerHTML = `Saved <b>${esc(out.fileName)}</b>. Fingerprint <span class="mono">${out.sha256.slice(0, 16)}\u2026</span> matches what was sent.`;
-    sendMeta.remaining -= 1;
     if (sendMeta.remaining > 0) $('#send-btn').disabled = false;
+    else if (mode === 'otp') $('#send-otp-btn').disabled = true;
   } catch (ex) {
     PG.hide();
-    $('#send-btn').disabled = false;
+    if (sendMeta.remaining > 0) $('#send-btn').disabled = false;
     status.textContent = '';
     err.textContent = errText(ex);
   }

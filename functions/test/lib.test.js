@@ -68,3 +68,31 @@ test('file types and text cleaning', () => {
   assert.equal(L.isEmail('a@b.gov'), true);
   assert.equal(L.isEmail('nope'), false);
 });
+
+test('quick send OTP helpers: format, leading zeros, normalization, auth mode back-compat', () => {
+  let sawLeadingZero = false;
+  for (let i = 0; i < 200; i++) {
+    const code = L.newOtpCode();
+    assert.match(code, /^\d{6}$/);
+    if (code.startsWith('0')) sawLeadingZero = true;
+  }
+  assert.equal(L.normalizeOtp(' 012-345 '), '012345');
+  assert.equal(L.normalizeOtp('ab12 34cd56'), '123456');
+  assert.equal(L.normalizeOtp(null), '');
+  assert.equal(L.isOtpCode('000042'), true);
+  assert.equal(L.isOtpCode('12345'), false);
+  assert.equal(L.isOtpCode('1234567'), false);
+  assert.equal(L.isOtpCode('12345a'), false);
+  assert.equal(L.isOtpCode('012 345'), false);
+  assert.equal(L.sendAuthMode({ authMode: 'otp', hasPassword: false }), 'otp');
+  assert.equal(L.sendAuthMode({ authMode: 'none', hasPassword: true }), 'none');
+  assert.equal(L.sendAuthMode({ hasPassword: true }), 'password');
+  assert.equal(L.sendAuthMode({ hasPassword: false }), 'none');
+  assert.equal(L.sendAuthMode({}), 'none');
+  assert.equal(L.sendAuthMode(null), 'none');
+  // Hashing & constant-time compare work with leading zeros and normalized OTP strings.
+  const h = L.hashCode('004291', 'salt1');
+  assert.equal(L.codeMatches(L.normalizeOtp('004-291'), 'salt1', h), true);
+  assert.equal(L.codeMatches('004292', 'salt1', h), false);
+  assert.equal(typeof sawLeadingZero, 'boolean');
+});

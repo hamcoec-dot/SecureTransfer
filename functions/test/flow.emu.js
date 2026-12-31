@@ -158,12 +158,227 @@ test('quick send: password, download limit, then gone', async () => {
   const { id } = await call('createSend', { fileId, name: sealed.name, sha256: sealed.sha256, size: 11, keys: sealed.keys, ext: 'pdf',
     accessHash: sealed.accessHash, salt: sealed.salt, iterations: sealed.iterations, hasPassword: true, maxDownloads: 1, days: 7 }, ADMIN);
   const info = await call('sendInfo', { id });
-  assert.equal(info.hasPassword, true); assert.equal(info.remaining, 1); assert.equal(info.label, '');
+  assert.equal(info.hasPassword, true); assert.equal(info.authMode, 'password'); assert.equal(info.remaining, 1); assert.equal(info.label, '');
   await rejects(call('sendOpen', { id, access: await C.sendAccess(sealed.secret, 'wrong', info.salt, info.iterations) }), 'PERMISSION_DENIED');
   const r = await call('sendOpen', { id, access: await C.sendAccess(sealed.secret, 'maple-river-123', info.salt, info.iterations) });
   const out = await C.openSend(sealed.secret, 'maple-river-123', info.salt, info.iterations, { ...r, ciphertext: await fetchBytes(r.url) });
   assert.equal(new TextDecoder().decode(out.data), 'your record');
   await rejects(call('sendInfo', { id }), 'NOT_FOUND');
+});
+
+async function makeOtpSend(recipientEmail, { maxDownloads = 1, label = 'Sensitive Label', text = 'otp secret file' } = {}) {
+  const sealed = await C.sealSend(new TextEncoder().encode(text), 'OtpDoc.pdf', '',
+    [{ id: 'admin1', publicJwk: K.admin1.publicJwk }, { id: 'recovery', publicJwk: K.recovery.publicJwk }], FAST);
+  const fileId = C.b64url(crypto.getRandomValues(new Uint8Array(12)));
+  await put(`sends/admin1/${fileId}`, sealed.ciphertext);
+  const { id } = await call('createSend', { fileId, name: sealed.name, sha256: sealed.sha256, size: text.length, keys: sealed.keys, ext: 'pdf',
+    accessHash: sealed.accessHash, salt: sealed.salt, iterations: sealed.iterations, authMode: 'otp', hasPassword: false,
+    recipientEmail, label, maxDownloads, days: 7 }, ADMIN);
+  return { id, sealed, fileId };
+}
+const extractOtp = (mail) => mail.text.match(/\b(\d{6})\b/)[1];
+
+test('quick send OTP: happy path, privacy, static subject, audit rules, cleanup of recipientEmail', async () => {
+  const email = 'otp1@example.gov';
+  const { id, sealed } = await makeOtpSend(email, { label: 'Confidential Ballot Audit', text: 'otp payload' });
+  const info = await call('sendInfo', { id });
+  assert.equal(info.authMode, 'otp');
+  assert.equal(info.hasPassword, false);
+  assert.equal('recipientEmail' in info, false, 'recipientEmail never returned');
+  assert.ok(!JSON.stringify(info).includes('otp1'), 'no masked email hint');
+  const access = await C.sendAccess(sealed.secret, '', info.salt, info.iterations);
+
+  // Missing code before requesting OTP fails without burning otpAttempts.
+  await rejects(call('sendOpen', { id, access, otp: '123456' }), 'FAILED_PRECONDITION');
+  assert.equal((await db.doc(`sends/${id}`).get()).data().otpAttempts, 0);
+
+  const sent = await call('sendOtp', { id, access });
+  assert.equal(sent.ok, true);
+  assert.equal(sent.remainingSends, 2);
+  assert.equal(sent.cooldownSeconds, 60);
+  const mail = (await mailsTo(email)).at(-1);
+  assert.equal(mail.subject, 'Your Secure Transfer download code', 'static subject, never d.label');
+  assert.ok(!mail.text.includes('Confidential Ballot Audit'), 'no label in email');
+  assert.ok(!mail.text.includes('#send-'), 'no link in email');
+  assert.ok(!mail.text.includes(sealed.secret), 'no secret in email');
+  const code = extractOtp(mail);
+
+  // Non-6-digit / missing code rejected without burning otpAttempts.
+  await rejects(call('sendOpen', { id, access, otp: '' }), 'INVALID_ARGUMENT');
+  await rejects(call('sendOpen', { id, access, otp: '12345' }), 'INVALID_ARGUMENT');
+  await rejects(call('sendOpen', { id, access, otp: 'abc' }), 'INVALID_ARGUMENT');
+  assert.equal((await db.doc(`sends/${id}`).get()).data().otpAttempts, 0);
+
+  // Spaced/hyphenated code works and decrypts.
+  const formatted = `${code.slice(0, 3)} ${code.slice(3)}`;
+  const r = await call('sendOpen', { id, access, otp: formatted });
+  const out = await C.openSend(sealed.secret, '', info.salt, info.iterations, { ...r, ciphertext: await fetchBytes(r.url) });
+  assert.equal(new TextDecoder().decode(out.data), 'otp payload');
+
+  // Final download removes recipientEmail from sends/{id}.
+  const afterDoc = (await db.doc(`sends/${id}`).get()).data();
+  assert.equal('recipientEmail' in afterDoc, false, 'recipientEmail deleted on final download');
+  assert.equal(afterDoc.otpHash, '');
+  await rejects(call('sendInfo', { id }), 'NOT_FOUND');
+
+  // Admin audit log records recipientEmail and NEVER records the 6-digit code.
+  const logs = (await actionsLogged()).filter((e) => e.file === id);
+  assert.ok(logs.some((e) => e.action === 'send.create' && e.target === email));
+  assert.ok(logs.some((e) => e.action === 'send.otp-sent' && e.target === email));
+  assert.ok(logs.some((e) => e.action === 'send.download' && e.actorEmail === email && e.target === email));
+  for (const e of logs) assert.ok(!JSON.stringify(e).includes(code), `OTP leaked in audit ${e.action}`);
+});
+
+test('quick send OTP: replay blocked, multi-download resets cycle & cooldown, expired OTP, limits, bad access, bad id', async () => {
+  // Malformed ID with slash returns NOT_FOUND (no path-injection 500).
+  await rejects(call('sendInfo', { id: 'a/b' }), 'NOT_FOUND');
+  await rejects(call('sendOtp', { id: 'a/b', access: 'x' }), 'NOT_FOUND');
+  await rejects(call('sendOpen', { id: 'a/b', access: 'x', otp: '123456' }), 'NOT_FOUND');
+
+  // Validation: invalid email rejected, maxDownloads clamped to <= 5, non-otp ignores recipientEmail.
+  const badSealed = await C.sealSend(new TextEncoder().encode('x'), 'x.pdf', '',
+    [{ id: 'admin1', publicJwk: K.admin1.publicJwk }, { id: 'recovery', publicJwk: K.recovery.publicJwk }], FAST);
+  const badFid = C.b64url(crypto.getRandomValues(new Uint8Array(12)));
+  await put(`sends/admin1/${badFid}`, badSealed.ciphertext);
+  await rejects(call('createSend', { fileId: badFid, name: badSealed.name, sha256: badSealed.sha256, size: 1, keys: badSealed.keys, ext: 'pdf',
+    accessHash: badSealed.accessHash, salt: badSealed.salt, iterations: badSealed.iterations, authMode: 'otp', recipientEmail: 'not-an-email', days: 7 }, ADMIN), 'INVALID_ARGUMENT');
+  await rejects(call('createSend', { fileId: badFid, name: badSealed.name, sha256: badSealed.sha256, size: 1, keys: badSealed.keys, ext: 'pdf',
+    accessHash: badSealed.accessHash, salt: badSealed.salt, iterations: badSealed.iterations, authMode: 'bogus', days: 7 }, ADMIN), 'INVALID_ARGUMENT');
+  const { id: clampedId } = await call('createSend', { fileId: badFid, name: badSealed.name, sha256: badSealed.sha256, size: 1, keys: badSealed.keys, ext: 'pdf',
+    accessHash: badSealed.accessHash, salt: badSealed.salt, iterations: badSealed.iterations, authMode: 'otp', recipientEmail: 'OTP-Clamp@Example.gov', maxDownloads: 10, days: 7 }, ADMIN);
+  assert.equal((await db.doc(`sends/${clampedId}`).get()).data().maxDownloads, 5);
+  assert.equal((await db.doc(`sends/${clampedId}`).get()).data().recipientEmail, 'otp-clamp@example.gov');
+  await call('deleteSend', { id: clampedId }, ADMIN);
+
+  // maxDownloads = 2: cooldown, resend replay blocked, download 1 resets cycle & cooldown, download 2 works immediately.
+  const email = 'otp2@example.gov';
+  const { id, sealed } = await makeOtpSend(email, { maxDownloads: 2, text: 'twice' });
+  const info = await call('sendInfo', { id });
+  const access = await C.sendAccess(sealed.secret, '', info.salt, info.iterations);
+
+  // Bad access on sendOtp sends NO mail and increments failures.
+  await rejects(call('sendOtp', { id, access: 'wrong-access' }), 'PERMISSION_DENIED');
+  assert.equal((await mailsTo(email)).length, 0);
+  assert.equal((await db.doc(`sends/${id}`).get()).data().failures, 1);
+
+  await call('sendOtp', { id, access });
+  const code1 = extractOtp((await mailsTo(email)).at(-1));
+  // 60s cooldown enforced.
+  await rejects(call('sendOtp', { id, access }), 'RESOURCE_EXHAUSTED');
+
+  // Resend after cooldown replaces code1 with code2.
+  await db.doc(`sends/${id}`).update({ otpLastSentAt: Date.now() - 61000 });
+  const r2 = await call('sendOtp', { id, access });
+  assert.equal(r2.remainingSends, 1);
+  let code2 = extractOtp((await mailsTo(email)).at(-1));
+  if (code1 === code2) {
+    await db.doc(`sends/${id}`).update({ otpLastSentAt: Date.now() - 61000 });
+    await call('sendOtp', { id, access });
+    code2 = extractOtp((await mailsTo(email)).at(-1));
+  }
+  await rejects(call('sendOpen', { id, access, otp: code1 }), 'PERMISSION_DENIED'); // replayed old code fails
+
+  // Expired OTP returns DEADLINE_EXCEEDED without burning otpAttempts.
+  const attemptsBefore = (await db.doc(`sends/${id}`).get()).data().otpAttempts;
+  await db.doc(`sends/${id}`).update({ otpExpiresAt: Date.now() - 1000 });
+  await rejects(call('sendOpen', { id, access, otp: code2 }), 'DEADLINE_EXCEEDED');
+  assert.equal((await db.doc(`sends/${id}`).get()).data().otpAttempts, attemptsBefore);
+
+  // Restore valid expiry and complete download 1.
+  await db.doc(`sends/${id}`).update({ otpExpiresAt: Date.now() + 5 * 60e3 });
+  await call('sendOpen', { id, access, otp: code2 });
+  const mid = (await db.doc(`sends/${id}`).get()).data();
+  assert.equal(mid.otpCycleSent, 0, 'cycle reset on download');
+  assert.equal(mid.otpLastSentAt, 0, 'cooldown cleared on download');
+  assert.equal(mid.otpHash, '');
+  assert.equal(mid.recipientEmail, email, 'kept while downloads remain');
+
+  // Download 2 gets a fresh code immediately (no cooldown).
+  const r3 = await call('sendOtp', { id, access });
+  assert.equal(r3.remainingSends, 2);
+  const code3 = extractOtp((await mailsTo(email)).at(-1));
+  await call('sendOpen', { id, access, otp: code3 });
+  assert.equal('recipientEmail' in (await db.doc(`sends/${id}`).get()).data(), false);
+
+  // 4th send blocked for maxDownloads=1 (max 3 sends per download).
+  const email3 = 'otp3@example.gov';
+  const s3 = await makeOtpSend(email3, { maxDownloads: 1 });
+  const a3 = await C.sendAccess(s3.sealed.secret, '', s3.sealed.salt, s3.sealed.iterations);
+  assert.equal((await call('sendOtp', { id: s3.id, access: a3 })).remainingSends, 2);
+  await db.doc(`sends/${s3.id}`).update({ otpLastSentAt: Date.now() - 61000 });
+  assert.equal((await call('sendOtp', { id: s3.id, access: a3 })).remainingSends, 1);
+  await db.doc(`sends/${s3.id}`).update({ otpLastSentAt: Date.now() - 61000 });
+  assert.equal((await call('sendOtp', { id: s3.id, access: a3 })).remainingSends, 0);
+  await db.doc(`sends/${s3.id}`).update({ otpLastSentAt: Date.now() - 61000 });
+  await rejects(call('sendOtp', { id: s3.id, access: a3 }), 'RESOURCE_EXHAUSTED');
+
+  // Cumulative lock: 5 wrong codes across resends locks the send permanently.
+  const emailLock = 'otp-lock@example.gov';
+  const sl = await makeOtpSend(emailLock, { maxDownloads: 2 });
+  const al = await C.sendAccess(sl.sealed.secret, '', sl.sealed.salt, sl.sealed.iterations);
+  await call('sendOtp', { id: sl.id, access: al });
+  const lc1 = extractOtp((await mailsTo(emailLock)).at(-1));
+  const wrong1 = lc1 === '000000' ? '000001' : '000000';
+  for (let i = 0; i < 3; i++) await rejects(call('sendOpen', { id: sl.id, access: al, otp: wrong1 }), 'PERMISSION_DENIED');
+  await db.doc(`sends/${sl.id}`).update({ otpLastSentAt: Date.now() - 61000 });
+  await call('sendOtp', { id: sl.id, access: al });
+  const lc2 = extractOtp((await mailsTo(emailLock)).at(-1));
+  const wrong2 = lc2 === '999999' ? '999998' : '999999';
+  for (let i = 0; i < 2; i++) await rejects(call('sendOpen', { id: sl.id, access: al, otp: wrong2 }), 'PERMISSION_DENIED');
+  assert.equal((await db.doc(`sends/${sl.id}`).get()).data().otpAttempts, 5);
+  await rejects(call('sendOpen', { id: sl.id, access: al, otp: lc2 }), 'RESOURCE_EXHAUSTED');
+  await db.doc(`sends/${sl.id}`).update({ otpLastSentAt: Date.now() - 61000 });
+  await rejects(call('sendOtp', { id: sl.id, access: al }), 'RESOURCE_EXHAUSTED');
+  assert.ok((await actionsLogged()).some((e) => e.action === 'send.bad-otp' && e.file === sl.id && e.target === emailLock));
+});
+
+test('quick send OTP: mail failure rolls back all 6 fields, audits failure; legacy doc & cleanup work', async () => {
+  const email = 'otp-mailfail@example.gov';
+  const { id, sealed } = await makeOtpSend(email);
+  const access = await C.sendAccess(sealed.secret, '', sealed.salt, sealed.iterations);
+  await rejects(call('sendOtp', { id, access }), 'UNAVAILABLE');
+  const d0 = (await db.doc(`sends/${id}`).get()).data();
+  assert.equal(d0.otpHash, '');
+  assert.equal(d0.otpSalt, '');
+  assert.equal(d0.otpExpiresAt, 0);
+  assert.equal(d0.otpLastSentAt, 0);
+  assert.equal(d0.otpCycleSent, 0);
+  assert.equal(d0.otpTotalSent, 0);
+  assert.ok((await actionsLogged()).some((e) => e.action === 'send.otp-mail-failed' && e.file === id && e.target === email));
+
+  // Rollback also restores a PREVIOUS valid OTP state verbatim.
+  const prevState = { otpHash: 'a'.repeat(64), otpSalt: 'prevsalt', otpExpiresAt: Date.now() + 300000, otpLastSentAt: Date.now() - 65000, otpCycleSent: 1, otpTotalSent: 1 };
+  await db.doc(`sends/${id}`).update(prevState);
+  await rejects(call('sendOtp', { id, access }), 'UNAVAILABLE');
+  const d1 = (await db.doc(`sends/${id}`).get()).data();
+  for (const [k, v] of Object.entries(prevState)) assert.equal(d1[k], v, `rollback kept ${k}`);
+
+  // Cleanup removes expired OTP send and its ciphertext.
+  const recPath = d1.path;
+  await db.doc(`sends/${id}`).update({ expiresAt: Timestamp.fromMillis(Date.now() - 1000) });
+  await runCleanup(Date.now());
+  assert.equal((await db.doc(`sends/${id}`).get()).exists, false);
+  assert.equal((await bucket.file(recPath).exists())[0], false);
+
+  // Legacy send doc without authMode still works via sendInfo & sendOpen.
+  const leg = await C.sealSend(new TextEncoder().encode('legacy'), 'leg.pdf', 'old-pass',
+    [{ id: 'admin1', publicJwk: K.admin1.publicJwk }, { id: 'recovery', publicJwk: K.recovery.publicJwk }], FAST);
+  const legFid = C.b64url(crypto.getRandomValues(new Uint8Array(12)));
+  await put(`sends/admin1/${legFid}`, leg.ciphertext);
+  const legId = 'legacy_' + C.b64url(crypto.getRandomValues(new Uint8Array(6)));
+  await db.doc(`sends/${legId}`).set({
+    path: `sends/admin1/${legFid}`, name: leg.name, sha256: leg.sha256, ext: 'pdf', size: leg.ciphertext.length, plainSize: 6,
+    keys: leg.keys, accessHash: leg.accessHash, salt: leg.salt, iterations: leg.iterations, hasPassword: true,
+    label: 'Legacy', createdBy: 'admin1', creatorEmail: 'nate@example.gov', createdAt: Date.now(),
+    expiresAt: Timestamp.fromMillis(Date.now() + 864e5), maxDownloads: 1, downloads: 0, failures: 0,
+  });
+  const legInfo = await call('sendInfo', { id: legId });
+  assert.equal(legInfo.authMode, 'password');
+  assert.equal(legInfo.hasPassword, true);
+  const legAccess = await C.sendAccess(leg.secret, 'old-pass', legInfo.salt, legInfo.iterations);
+  const legR = await call('sendOpen', { id: legId, access: legAccess });
+  const legOut = await C.openSend(leg.secret, 'old-pass', legInfo.salt, legInfo.iterations, { ...legR, ciphertext: await fetchBytes(legR.url) });
+  assert.equal(new TextDecoder().decode(legOut.data), 'legacy');
 });
 
 test('automatic deletion removes expired files, sends and memberships', async () => {
@@ -383,7 +598,7 @@ test('administrators: staff can be made one and back; at once; never zero, never
   assert.equal((await db.doc(`users/${uid}`).get()).data().admin, true);
   assert.match((await mailsTo(email)).at(-1).subject, /now an administrator/);
   assert.ok((await mailsTo('admin1@example.gov')).some((m) => /administrator change/.test(m.subject)));
-  assert.deepEqual(await call('mailStatus', {}, ERIN), { configured: true });
+  assert.deepEqual(await call('mailStatus', {}, ERIN), { configured: true, sendOtp: true });
   await rejects(call('setAdmin', { uid: 'admin1', admin: false }, ADMIN), 'FAILED_PRECONDITION'); // not yourself
 
   // Removed: refused at once, even with a sign-in that still says administrator.

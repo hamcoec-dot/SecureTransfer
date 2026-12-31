@@ -740,7 +740,20 @@ H.dropoffFinish = async (req) => {
   return { ok: true };
 };
 
-// ---------------------------------------------------------------- quick send (link + optional password)
+// ---------------------------------------------------------------- quick send (email OTP, password, or link only)
+const SEND_AUTH_MODES = ['otp', 'password', 'none'];
+const OTP_TTL_MS = 10 * 60e3;
+const OTP_COOLDOWN_MS = 60e3;
+const OTP_MAX_PER_CYCLE = 3;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_MAX_DOWNLOADS = 5;
+
+function sendRef(id) {
+  const s = String(id || '');
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(s)) throw new HttpsError('not-found', 'This link has expired or was already used.');
+  return db.doc(`sends/${s}`);
+}
+
 H.createSend = async (req) => {
   const u = await requireAdmin(req);
   const s = await settings();
@@ -749,8 +762,20 @@ H.createSend = async (req) => {
   if (!L.extensionAllowed('x.' + ext)) throw new HttpsError('invalid-argument', 'That type of file can’t be sent.');
   if (!/^[0-9a-f]{64}$/.test(String(accessHash)) || !/^[0-9a-f]{64}$/.test(String(sha256))) throw new HttpsError('invalid-argument', 'Bad request.');
   if (!keysValid(keys, [u.uid, 'recovery'])) throw new HttpsError('invalid-argument', 'The file must be shared with you and the recovery key.');
+  const rawMode = req.data?.authMode;
+  const authMode = rawMode === undefined || rawMode === null || rawMode === ''
+    ? (hasPassword === true ? 'password' : 'none')
+    : String(rawMode);
+  if (!SEND_AUTH_MODES.includes(authMode)) throw new HttpsError('invalid-argument', 'Pick how the recipient confirms it’s them.');
+  let recipientEmail = '';
+  if (authMode === 'otp') {
+    if (!mailConfigured()) throw new HttpsError('failed-precondition', 'Email isn’t set up on this server yet, so email codes can’t be used.');
+    recipientEmail = String(req.data?.recipientEmail || '').trim().toLowerCase();
+    if (!L.isEmail(recipientEmail)) throw new HttpsError('invalid-argument', 'Enter a full email address for the recipient.');
+  }
   const days = checkDays(req.data?.days ?? 7, s.maxDays);
-  const maxDownloads = Math.min(10, Math.max(1, Number(req.data?.maxDownloads) || 1));
+  const maxCap = authMode === 'otp' ? OTP_MAX_DOWNLOADS : 10;
+  const maxDownloads = Math.min(maxCap, Math.max(1, Math.trunc(Number(req.data?.maxDownloads) || 1)));
   const path = `sends/${u.uid}/${fileId}`;
   const meta = await bucket().file(path).getMetadata().then(([m]) => m, (e) => { if (e.code === 404) return null; throw e; });
   if (!meta) throw new HttpsError('failed-precondition', 'The upload did not finish. Try again.');
@@ -758,16 +783,26 @@ H.createSend = async (req) => {
   const now = Date.now();
   await db.doc(`sends/${id}`).set({
     path, name, sha256, ext: String(ext).toLowerCase(), size: Number(meta.size), plainSize: Number(size) || 0, keys,
-    accessHash, salt: String(salt), iterations: Number(iterations) || 600000, hasPassword: hasPassword === true,
+    accessHash, salt: String(salt), iterations: Number(iterations) || 600000,
+    authMode, hasPassword: authMode === 'password',
     label: L.cleanText(label, 100), createdBy: u.uid, creatorEmail: u.email, createdAt: now,
     expiresAt: Timestamp.fromMillis(now + days * L.DAY_MS), maxDownloads, downloads: 0, failures: 0,
+    ...(authMode === 'otp' ? {
+      recipientEmail,
+      otpHash: '', otpSalt: '', otpExpiresAt: 0, otpLastSentAt: 0, otpCycleSent: 0, otpTotalSent: 0, otpAttempts: 0,
+    } : {}),
   });
-  await audit('send.create', { file: id, note: `${L.cleanText(label, 100) || 'quick send'}; ${maxDownloads} download(s), ${days} days${hasPassword ? ', password' : ''}` }, req);
+  const modeNote = authMode === 'otp' ? ', email code' : authMode === 'password' ? ', password' : '';
+  await audit('send.create', {
+    file: id,
+    ...(authMode === 'otp' ? { target: recipientEmail } : {}),
+    note: `${L.cleanText(label, 100) || 'quick send'}; ${maxDownloads} download(s), ${days} days${modeNote}`,
+  }, req);
   return { id };
 };
 
 async function sendFor(id) {
-  const ref = db.doc(`sends/${String(id || '').slice(0, 40)}`);
+  const ref = sendRef(id);
   const snap = await ref.get();
   if (!snap.exists) throw new HttpsError('not-found', 'This link has expired or was already used.');
   const d = snap.data();
@@ -775,34 +810,201 @@ async function sendFor(id) {
   return { ref, d };
 }
 
-/** Anyone with the link: what the page needs to ask for (never the file name). */
+/** Anyone with the link: what the page needs to ask for (never the file name or recipient email). */
 H.sendInfo = async (req) => {
   const { d } = await sendFor(req.data?.id);
-  return { hasPassword: d.hasPassword, salt: d.salt, iterations: d.iterations, expiresAt: ms(d.expiresAt),
+  const authMode = L.sendAuthMode(d);
+  return { authMode, hasPassword: authMode === 'password', salt: d.salt, iterations: d.iterations, expiresAt: ms(d.expiresAt),
     remaining: d.maxDownloads - d.downloads, size: d.plainSize || d.size, label: d.label || '' };
 };
 
-/** Anyone with the link (and password): check access, count the download, return a 5-minute link. */
-H.sendOpen = async (req) => {
-  const { ref, d } = await sendFor(req.data?.id);
-  if (d.failures >= 10) throw new HttpsError('resource-exhausted', 'Too many wrong passwords. Ask the Election Commission to send it again.');
+/** Anyone with an email-code quick send link: email a fresh 6-digit code to the recipient address on file. */
+H.sendOtp = async (req) => {
+  const ref = sendRef(req.data?.id);
+  const now = Date.now();
   const given = createHash('sha256').update(String(req.data?.access || '')).digest('hex');
-  const a = Buffer.from(given, 'hex'), b = Buffer.from(d.accessHash, 'hex');
-  if (a.length !== b.length || !timingSafeEqual(a, b)) {
-    await ref.update({ failures: FieldValue.increment(1) });
-    await audit('send.bad-password', { file: ref.id, actor: 'anonymous' }, req);
-    throw new HttpsError('permission-denied', d.hasPassword ? 'That password is not right.' : 'This link is not complete. Copy the whole link.');
+  const givenBuf = Buffer.from(given, 'hex');
+  const code = L.newOtpCode();
+  const salt = L.newId(16);
+  const newHash = L.hashCode(code, salt);
+
+  const txRes = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return { ok: false, status: 'not-found', msg: 'This link has expired or was already used.' };
+    const d = snap.data();
+    if (ms(d.expiresAt) < now || d.downloads >= d.maxDownloads) {
+      return { ok: false, status: 'not-found', msg: 'This link has expired or was already used.' };
+    }
+    if (L.sendAuthMode(d) !== 'otp') {
+      return { ok: false, status: 'failed-precondition', msg: 'This link does not use an email code.' };
+    }
+    if ((d.failures || 0) >= 10 || (d.otpAttempts || 0) >= OTP_MAX_ATTEMPTS) {
+      return { ok: false, status: 'resource-exhausted', msg: 'Too many wrong tries. Ask the Election Commission to send it again.' };
+    }
+    const expectedBuf = Buffer.from(String(d.accessHash || ''), 'hex');
+    if (givenBuf.length !== expectedBuf.length || !timingSafeEqual(givenBuf, expectedBuf)) {
+      tx.update(ref, { failures: FieldValue.increment(1) });
+      return { ok: false, status: 'permission-denied', msg: 'This link is not complete. Copy the whole link.',
+        auditAction: 'send.bad-access', target: d.recipientEmail || '' };
+    }
+    if (!mailConfigured()) {
+      return { ok: false, status: 'failed-precondition', msg: 'Email isn’t set up on this server right now. Ask the Election Commission to send it another way.' };
+    }
+    const cycleSent = d.otpCycleSent || 0;
+    const totalSent = d.otpTotalSent || 0;
+    const totalCap = d.maxDownloads * OTP_MAX_PER_CYCLE;
+    if (cycleSent >= OTP_MAX_PER_CYCLE || totalSent >= totalCap) {
+      return { ok: false, status: 'resource-exhausted', msg: 'You’ve reached the limit for email codes on this download. Ask the Election Commission to send it again.' };
+    }
+    const lastSent = Number(d.otpLastSentAt) || 0;
+    if (lastSent > 0 && now - lastSent < OTP_COOLDOWN_MS) {
+      const wait = Math.max(1, Math.ceil((OTP_COOLDOWN_MS - (now - lastSent)) / 1000));
+      return { ok: false, status: 'resource-exhausted', msg: `Wait ${wait} second${wait === 1 ? '' : 's'} before asking for another code.` };
+    }
+    const prev = {
+      otpHash: d.otpHash || '', otpSalt: d.otpSalt || '', otpExpiresAt: Number(d.otpExpiresAt) || 0,
+      otpLastSentAt: lastSent, otpCycleSent: cycleSent, otpTotalSent: totalSent,
+    };
+    const expiresAt = Math.min(now + OTP_TTL_MS, ms(d.expiresAt));
+    const nextCycle = cycleSent + 1;
+    const nextTotal = totalSent + 1;
+    tx.update(ref, {
+      otpHash: newHash, otpSalt: salt, otpExpiresAt: expiresAt,
+      otpLastSentAt: now, otpCycleSent: nextCycle, otpTotalSent: nextTotal,
+    });
+    return {
+      ok: true, prev, recipientEmail: d.recipientEmail, expiresAt,
+      remainingSends: Math.min(OTP_MAX_PER_CYCLE - nextCycle, totalCap - nextTotal),
+    };
+  });
+
+  if (!txRes.ok) {
+    if (txRes.auditAction) await audit(txRes.auditAction, { file: ref.id, actor: 'anonymous', ...(txRes.target ? { target: txRes.target } : {}) }, req);
+    throw new HttpsError(txRes.status, txRes.msg);
   }
-  const after = d.downloads + 1;
-  const patch = { downloads: FieldValue.increment(1), lastDownloadAt: Date.now() };
-  if (after >= d.maxDownloads) patch.expiresAt = Timestamp.fromMillis(Date.now() + 10 * 60e3); // removed by cleanup
-  await ref.update(patch);
-  const [url] = await Promise.all([readUrl(d.path), audit('send.download', { file: ref.id, actor: 'link', note: `${after} of ${d.maxDownloads}` }, req),
-    notify(d.creatorEmail, 'Secure Transfer: your quick send was downloaded',
-    `Your quick send${d.label ? ` "${d.label}"` : ''} was downloaded (${after} of ${d.maxDownloads}) on ` +
-    `${new Date().toLocaleString('en-US', { timeZone: 'America/New_York' })}, from IP ${req.rawRequest?.ip || 'unknown'}.` +
-    (after >= d.maxDownloads ? ' It has reached its limit and will be deleted within 10 minutes.' : ''))]);
-  return { url, name: d.name, sha256: d.sha256 };
+
+  try {
+    await sendMail(
+      txRes.recipientEmail,
+      'Your Secure Transfer download code',
+      `Your 6-digit download code is:\n\n${code}\n\n` +
+      'Enter this code on the Secure Transfer page you already have open. It expires in 10 minutes (or when the link expires) and stops working if you request a new code or finish the download.\n\n' +
+      'If you didn’t expect this email, you can ignore it.\n\n' +
+      'Hamilton County Election Commission · Secure Transfer',
+    );
+  } catch (e) {
+    logger.warn('otp mail failed', e.message);
+    try {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return;
+        const cur = snap.data();
+        if (cur.otpHash === newHash && Number(cur.otpLastSentAt) === now) tx.update(ref, txRes.prev);
+      });
+    } catch (rollbackErr) {
+      logger.warn('otp rollback failed', rollbackErr.message);
+    }
+    await audit('send.otp-mail-failed', { file: ref.id, actor: 'link', target: txRes.recipientEmail }, req);
+    throw new HttpsError('unavailable', 'The email couldn’t be sent right now. Try again in a minute.');
+  }
+
+  await audit('send.otp-sent', { file: ref.id, actor: 'link', target: txRes.recipientEmail }, req);
+  return { ok: true, expiresAt: txRes.expiresAt, remainingSends: txRes.remainingSends, cooldownSeconds: 60 };
+};
+
+/** Anyone with the link (and password or email code): check access, count the download, return a 5-minute link. */
+H.sendOpen = async (req) => {
+  const ref = sendRef(req.data?.id);
+  const now = Date.now();
+  const given = createHash('sha256').update(String(req.data?.access || '')).digest('hex');
+  const givenBuf = Buffer.from(given, 'hex');
+
+  const txRes = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return { ok: false, status: 'not-found', msg: 'This link has expired or was already used.' };
+    const d = snap.data();
+    if (ms(d.expiresAt) < now || d.downloads >= d.maxDownloads) {
+      return { ok: false, status: 'not-found', msg: 'This link has expired or was already used.' };
+    }
+    const mode = L.sendAuthMode(d);
+    if ((d.failures || 0) >= 10) {
+      return { ok: false, status: 'resource-exhausted', msg: mode === 'otp'
+        ? 'Too many wrong tries. Ask the Election Commission to send it again.'
+        : 'Too many wrong passwords. Ask the Election Commission to send it again.' };
+    }
+    if (mode === 'otp' && (d.otpAttempts || 0) >= OTP_MAX_ATTEMPTS) {
+      return { ok: false, status: 'resource-exhausted', msg: 'Too many wrong codes. Ask the Election Commission to send it again.' };
+    }
+    const expectedBuf = Buffer.from(String(d.accessHash || ''), 'hex');
+    if (givenBuf.length !== expectedBuf.length || !timingSafeEqual(givenBuf, expectedBuf)) {
+      tx.update(ref, { failures: FieldValue.increment(1) });
+      return {
+        ok: false, status: 'permission-denied',
+        msg: mode === 'password' ? 'That password is not right.' : 'This link is not complete. Copy the whole link.',
+        auditAction: 'send.bad-password', actor: 'anonymous',
+        target: mode === 'otp' ? (d.recipientEmail || '') : '',
+      };
+    }
+    if (mode === 'otp') {
+      if (!d.otpHash) return { ok: false, status: 'failed-precondition', msg: 'Request a code first.' };
+      const otp = L.normalizeOtp(req.data?.otp);
+      if (!L.isOtpCode(otp)) return { ok: false, status: 'invalid-argument', msg: 'Enter the 6-digit code from the email.' };
+      if (now > Number(d.otpExpiresAt || 0)) {
+        return { ok: false, status: 'deadline-exceeded', msg: 'That code expired. Request a new code.' };
+      }
+      if (!L.codeMatches(otp, d.otpSalt, d.otpHash)) {
+        const attempts = (d.otpAttempts || 0) + 1;
+        tx.update(ref, { otpAttempts: FieldValue.increment(1) });
+        return {
+          ok: false, status: 'permission-denied',
+          msg: attempts >= OTP_MAX_ATTEMPTS
+            ? 'Too many wrong codes. Ask the Election Commission to send it again.'
+            : 'That code is not right.',
+          auditAction: 'send.bad-otp', actor: 'link', target: d.recipientEmail || '',
+          note: `attempt ${attempts} of ${OTP_MAX_ATTEMPTS}`,
+        };
+      }
+    }
+    const after = d.downloads + 1;
+    const patch = { downloads: FieldValue.increment(1), lastDownloadAt: now };
+    if (mode === 'otp') {
+      patch.otpHash = ''; patch.otpSalt = ''; patch.otpExpiresAt = 0; patch.otpLastSentAt = 0; patch.otpCycleSent = 0;
+    }
+    if (after >= d.maxDownloads) {
+      patch.expiresAt = Timestamp.fromMillis(now + 10 * 60e3); // removed by cleanup
+      if (mode === 'otp') patch.recipientEmail = FieldValue.delete();
+    }
+    tx.update(ref, patch);
+    return {
+      ok: true, after, maxDownloads: d.maxDownloads, path: d.path, name: d.name, sha256: d.sha256,
+      creatorEmail: d.creatorEmail, label: d.label || '', recipientEmail: mode === 'otp' ? (d.recipientEmail || '') : '',
+    };
+  });
+
+  if (!txRes.ok) {
+    if (txRes.auditAction) {
+      await audit(txRes.auditAction, {
+        file: ref.id, actor: txRes.actor || 'anonymous',
+        ...(txRes.target ? { target: txRes.target } : {}),
+        ...(txRes.note ? { note: txRes.note } : {}),
+      }, req);
+    }
+    throw new HttpsError(txRes.status, txRes.msg);
+  }
+
+  const [url] = await Promise.all([
+    readUrl(txRes.path),
+    audit('send.download', {
+      file: ref.id, actor: 'link',
+      ...(txRes.recipientEmail ? { actorEmail: txRes.recipientEmail, target: txRes.recipientEmail } : {}),
+      note: `${txRes.after} of ${txRes.maxDownloads}`,
+    }, req),
+    notify(txRes.creatorEmail, 'Secure Transfer: your quick send was downloaded',
+      `Your quick send${txRes.label ? ` "${txRes.label}"` : ''} was downloaded (${txRes.after} of ${txRes.maxDownloads}) on ` +
+      `${new Date().toLocaleString('en-US', { timeZone: 'America/New_York' })}, from IP ${req.rawRequest?.ip || 'unknown'}.` +
+      (txRes.after >= txRes.maxDownloads ? ' It has reached its limit and will be deleted within 10 minutes.' : '')),
+  ]);
+  return { url, name: txRes.name, sha256: txRes.sha256 };
 };
 
 H.deleteSend = async (req) => {
@@ -910,7 +1112,7 @@ export const cleanup = onSchedule({ schedule: 'every 60 minutes', timeZone: 'Ame
   logger.info('cleanup', r);
 });
 
-H.mailStatus = async (req) => { await requireAdmin(req); return { configured: mailConfigured() }; };
+H.mailStatus = async (req) => { await requireAdmin(req); return { configured: mailConfigured(), sendOtp: true }; };
 
 // ---------------------------------------------------------------- passkeys (WebAuthn)
 // Identity Platform has no passkeys, so the portal runs WebAuthn itself: a verified passkey assertion (which
