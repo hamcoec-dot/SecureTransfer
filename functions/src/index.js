@@ -11,6 +11,7 @@ import { setGlobalOptions, logger } from 'firebase-functions/v2';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import * as L from './lib.js';
 import { sendMail, mailConfigured, SMTP_URL } from './mail.js';
+import { notificationEmail, passwordActionEmail, otpCodeEmail, quickSendLinkEmail } from './mailTemplate.js';
 
 initializeApp();
 setGlobalOptions({ region: 'us-east1', maxInstances: 5, memory: '256MiB' });
@@ -110,7 +111,8 @@ async function adminEmails() {
 }
 async function notify(to, subject, text) {
   if (!to || (Array.isArray(to) && !to.length)) return;
-  try { await sendMail(to, subject, text + `\n\n${PORTAL_URL}\n\nHamilton County Election Commission · Secure Transfer`); }
+  const mail = notificationEmail({ subject, body: text, portalUrl: PORTAL_URL, staging: STAGING });
+  try { await sendMail(to, mail.subject, mail.text, mail.html); }
   catch (e) { logger.warn('mail failed', e.message); }
 }
 /** The "set your password" email, sent by us through the commission's mail account from noreply@ (Identity
@@ -120,14 +122,8 @@ async function passwordEmail(email, invited) {
   const link = new URL(await getAuth().generatePasswordResetLink(email));
   const code = link.searchParams.get('oobCode');
   const url = `${PORTAL_URL}?${STAGING ? 'staging&' : ''}mode=resetPassword&oobCode=${encodeURIComponent(code)}`;
-  const intro = invited
-    ? 'The Hamilton County Election Commission invited you to Secure Transfer, its secure file portal.'
-    : 'Someone asked to reset the password for your Secure Transfer account.';
-  await sendMail(email, invited ? 'You’re invited to Secure Transfer' : 'Reset your Secure Transfer password',
-    `${intro}\n\nSet your password here (account: ${email}):\n${url}\n\n` +
-    'The link works once and expires in about an hour. If it has expired, open Secure Transfer and click “Forgot your password?” for a new one.' +
-    (invited ? ' After setting your password you will set up an authenticator app.' : ' If you didn’t ask for this, you can ignore this email.') +
-    '\n\nHamilton County Election Commission · Secure Transfer');
+  const mail = passwordActionEmail({ email, invited, url, staging: STAGING });
+  await sendMail(email, mail.subject, mail.text, mail.html);
   return true;
 }
 async function userEmail(uid) {
@@ -884,14 +880,8 @@ H.sendOtp = async (req) => {
   }
 
   try {
-    await sendMail(
-      txRes.recipientEmail,
-      'Your Secure Transfer download code',
-      `Your 6-digit download code is:\n\n${code}\n\n` +
-      'Enter this code on the Secure Transfer page you already have open. It expires in 10 minutes (or when the link expires) and stops working if you request a new code or finish the download.\n\n' +
-      'If you didn’t expect this email, you can ignore it.\n\n' +
-      'Hamilton County Election Commission · Secure Transfer',
-    );
+    const mail = otpCodeEmail({ code, staging: STAGING });
+    await sendMail(txRes.recipientEmail, mail.subject, mail.text, mail.html);
   } catch (e) {
     logger.warn('otp mail failed', e.message);
     try {
@@ -965,17 +955,8 @@ H.sendLink = async (req) => {
   });
   const limitText = `${txRes.maxDownloads} download${txRes.maxDownloads === 1 ? '' : 's'}`;
   try {
-    await sendMail(
-      txRes.recipientEmail,
-      'Hamilton County Election Commission sent you a file',
-      'The Hamilton County Election Commission sent you a file securely.' +
-      (txRes.label ? `\n\nAbout this file: ${txRes.label}` : '') +
-      `\n\nOpen this link to download it:\n${url}\n\n` +
-      'When the page opens, click “Send me a code” to receive a 6-digit download code in a separate email.\n\n' +
-      `This link expires on ${expiresText} and allows up to ${limitText}.\n\n` +
-      'If you didn’t expect this email, you can ignore it.\n\n' +
-      'Hamilton County Election Commission · Secure Transfer',
-    );
+    const mail = quickSendLinkEmail({ url, label: txRes.label, expiresText, limitText, staging: STAGING });
+    await sendMail(txRes.recipientEmail, mail.subject, mail.text, mail.html);
   } catch (e) {
     logger.warn('link mail failed', e.message);
     try {
