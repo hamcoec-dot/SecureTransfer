@@ -139,11 +139,48 @@ function errText(e) {
   // A bare "Error" helps nobody: show the code so a screenshot says what went wrong.
   return m && m !== 'Error' ? m : `Something went wrong (${e?.code || 'unknown'}). Try again in a minute.`;
 }
-function saveBlob(data, name, type = 'application/octet-stream') {
-  const url = URL.createObjectURL(new Blob([data], { type }));
+function triggerDownload(url, name) {
   const a = Object.assign(document.createElement('a'), { href: url, download: name });
   document.body.append(a); a.click(); a.remove();
+}
+function saveBlob(data, name, type = 'application/octet-stream') {
+  const url = URL.createObjectURL(new Blob([data], { type }));
+  triggerDownload(url, name);
   setTimeout(() => URL.revokeObjectURL(url), 60e3);
+}
+let lastDownload = null, pendingFolderDownload = null;
+function clearLastDownload() {
+  if (lastDownload?.url) URL.revokeObjectURL(lastDownload.url);
+  lastDownload = null;
+}
+function clearPendingFolderDownload() { pendingFolderDownload = null; }
+function closeDownloadDialog() {
+  const dlg = $('#dlg');
+  if (dlg?.open && dlg.querySelector('[data-download-dlg]')) dlg.close();
+}
+function showFileReadyDialog(item) {
+  return dialog({
+    title: 'File ready',
+    ok: 'Done',
+    cancel: '',
+    body: `<p style="margin:0" data-download-dlg="ready">Your file <b>${esc(item.fileName)}</b> is ready. Fingerprint <span class="mono">${item.sha256.slice(0, 16)}\u2026</span> matches.</p>
+      <p class="fine" style="margin:0">If the download didn\u2019t start or you clicked Cancel, tap <b>Save file again</b> below \u2014 don\u2019t close or reload this page yet.</p>`,
+    onOpen: (form) => {
+      const okBtn = form.querySelector('button[value="ok"]');
+      okBtn.classList.remove('primary');
+      const resave = Object.assign(document.createElement('button'), {
+        type: 'button',
+        className: 'btn primary',
+        id: 'dlg-resave-btn',
+        textContent: 'Save file again',
+      });
+      resave.addEventListener('click', () => {
+        if (lastDownload === item) triggerDownload(item.url, item.fileName);
+      });
+      okBtn.before(resave);
+      resave.focus();
+    },
+  });
 }
 function deviceId() {
   try {
@@ -375,6 +412,7 @@ $('#forgot').addEventListener('click', async () => {
 $('#signout').addEventListener('click', () => signOutNow('Signed out.'));
 async function signOutNow(msg) {
   S.privateKey = null; S.files = {}; S.folders = []; S.foldersP = null;
+  clearLastDownload(); clearPendingFolderDownload(); closeDownloadDialog();
   await clearKeys();
   await signOut(auth).catch(() => {});
   if (msg) toast(msg);
@@ -1098,19 +1136,66 @@ async function downloadFile(id, recoveryKey = null) {
   const f = folderById(S.arg);
   const file = S.files[f.id]?.find((x) => x.id === id);
   const nm = file?.plainName || 'the file', sub = file ? fmtSize(file.plainSize || file.size) : '';
+  const failMsg = 'The download didn\u2019t finish.';
+  let pending = null;
   try {
     PG.show(`Getting ${nm} ready…`, null, sub);
     const r = await api.getDownload({ folder: f.id, file: id, useRecovery: !!recoveryKey });
-    PG.show(`Downloading and decrypting ${nm}`, 0, sub);
-    const sealed = { keys: r.keys, name: r.name, sha256: r.sha256 };
-    const out = await streamDownload(r.url, 'The download link expired. Try again.', (rd, write, total) =>
-      C.openFileStream(sealed, recoveryKey ? 'recovery' : S.user.uid, recoveryKey || S.privateKey, rd, write,
-        (p) => PG.show(`Downloading and decrypting ${nm}`, p, sub), total));
-    saveBlob(out.blob, out.fileName);
+    pending = {
+      url: r.url,
+      sealed: { keys: r.keys, name: r.name, sha256: r.sha256 },
+      keyId: recoveryKey ? 'recovery' : S.user.uid,
+      key: recoveryKey || S.privateKey,
+      nm, sub,
+      expiresAt: Date.now() + 4.5 * 60e3,
+      singleUse: !!(file?.deleteAfterDownload || file?.maxDownloads),
+    };
+    pendingFolderDownload = pending;
+    let out;
+    while (!out) {
+      try {
+        PG.show(`Downloading and decrypting ${nm}`, 0, sub);
+        out = await streamDownload(pending.url, failMsg, (rd, write, total) =>
+          C.openFileStream(pending.sealed, pending.keyId, pending.key, rd, write,
+            (p) => PG.show(`Downloading and decrypting ${nm}`, p, sub), total));
+      } catch (dlErr) {
+        PG.hide();
+        if (pendingFolderDownload !== pending || !S.user) return;
+        if (Date.now() < pending.expiresAt) {
+          const retry = await dialog({
+            title: 'Download didn\u2019t finish',
+            sub: 'Don\u2019t reload this page yet. Tap Retry download to try again with the same link.',
+            body: `<p class="fine" style="margin:0" data-download-dlg="retry">${esc(errText(dlErr))}</p>`,
+            ok: 'Retry download',
+            cancel: 'Close',
+          });
+          if (retry && pendingFolderDownload === pending && S.user && Date.now() < pending.expiresAt) continue;
+        }
+        if (pendingFolderDownload === pending) clearPendingFolderDownload();
+        if (Date.now() >= pending.expiresAt) {
+          toast(pending.singleUse
+            ? 'Download failed and the temporary link expired. Try downloading the file again only if downloads remain.'
+            : 'Download failed and the temporary link expired. Try again.');
+        } else {
+          toast('Download failed: ' + errText(dlErr));
+        }
+        if (pending.singleUse && S.user) render(true);
+        return;
+      }
+    }
+    if (pendingFolderDownload === pending) clearPendingFolderDownload();
+    if (!S.user) return;
+    clearLastDownload();
+    lastDownload = { url: URL.createObjectURL(out.blob), fileName: out.fileName, sha256: out.sha256 };
     PG.hide();
-    toast(`Saved ${out.fileName}. Fingerprint matches.`);
-    if (file?.deleteAfterDownload || file?.maxDownloads) render(true);
-  } catch (err) { PG.hide(); toast('Download failed: ' + errText(err)); }
+    triggerDownload(lastDownload.url, lastDownload.fileName);
+    if (pending.singleUse) render(true);
+    await showFileReadyDialog(lastDownload);
+  } catch (err) {
+    if (pendingFolderDownload === pending) clearPendingFolderDownload();
+    PG.hide();
+    toast('Download failed: ' + errText(err));
+  }
 }
 
 // ---------------------------------------------------------------- actions
@@ -1328,7 +1413,39 @@ if (isPublicLink()) showPublicLink();
 
 // ---------------------------------------------------------------- quick send: recipient page (no account)
 let sendMeta = null, otpTimer = null, otpCooldownUntil = 0, otpRemainingSends = null;
+let sendReady = null, sendPending = null, sendGen = 0;
 function clearOtpTimer() { if (otpTimer) { clearInterval(otpTimer); otpTimer = null; } }
+function clearSendReady() {
+  if (sendReady?.url) URL.revokeObjectURL(sendReady.url);
+  sendReady = null;
+  const b = $('#send-save-btn');
+  if (b) { b.hidden = true; b.classList.remove('primary'); }
+}
+function clearSendPending() { sendPending = null; }
+function resetSendBtn() {
+  const btn = $('#send-btn');
+  if (!btn) return;
+  btn.textContent = 'Download';
+  btn.disabled = !sendMeta || sendMeta.remaining <= 0;
+}
+function showSendReady() {
+  if (!sendReady) return;
+  $('#send-status').innerHTML = `Your file <b>${esc(sendReady.fileName)}</b> is ready. Fingerprint <span class="mono">${sendReady.sha256.slice(0, 16)}\u2026</span> matches what was sent. If the download didn\u2019t start or you clicked Cancel, tap <b>Save file again</b> below \u2014 don\u2019t close or reload this page yet.`;
+  const b = $('#send-save-btn');
+  if (b) {
+    b.hidden = false;
+    b.classList.toggle('primary', !sendMeta || sendMeta.remaining <= 0);
+  }
+}
+addEventListener('pagehide', () => {
+  const hadSendReady = !!sendReady;
+  clearSendReady();
+  if (hadSendReady) { const st = $('#send-status'); if (st) st.textContent = ''; }
+  if (sendPending) { clearSendPending(); resetSendBtn(); }
+  clearLastDownload();
+  clearPendingFolderDownload();
+  closeDownloadDialog();
+});
 function updateOtpBtn() {
   const btn = $('#send-otp-btn');
   if (!btn || !sendMeta) return;
@@ -1353,26 +1470,77 @@ function renderSendAbout() {
     `${leftTxt} · available until ${fmtDate(sendMeta.expiresAt)}`;
 }
 async function showSendPage() {
+  sendGen += 1;
+  const gen = sendGen;
   clearOtpTimer(); otpCooldownUntil = 0; otpRemainingSends = null; sendMeta = null;
+  clearSendReady(); clearSendPending();
   $('#app').hidden = true; $('#signin').hidden = true; $('#dropoff').hidden = true; $('#sendpage').hidden = false;
   $('#err-send').textContent = ''; $('#send-status').textContent = ''; $('#send-otp-status').textContent = '';
   $('#send-otp-code').value = ''; $('#send-pass').value = '';
-  $('#send-pass-field').hidden = true; $('#send-otp-box').hidden = true; $('#send-btn').disabled = true;
+  $('#send-pass-field').hidden = true; $('#send-otp-box').hidden = true;
+  $('#send-btn').textContent = 'Download'; $('#send-btn').disabled = true;
   $('#send-otp-btn').disabled = false; $('#send-otp-btn').textContent = 'Send me a code';
   const [id, secret] = location.hash.replace('#send-', '').split('.');
   if (!id || !secret) { $('#send-about').textContent = 'This link is not complete. Copy the whole link, including everything after the # sign.'; return; }
   try {
-    sendMeta = await api.sendInfo({ id });
+    const meta = await api.sendInfo({ id });
+    if (gen !== sendGen) return;
+    sendMeta = meta;
     const mode = sendMeta.authMode || (sendMeta.hasPassword ? 'password' : 'none');
     sendMeta.authMode = mode;
     renderSendAbout();
     $('#send-pass-field').hidden = mode !== 'password';
     $('#send-otp-box').hidden = mode !== 'otp';
-    $('#send-btn').disabled = false;
-    if (mode === 'password') $('#send-pass').focus();
-    else if (mode === 'otp') $('#send-otp-btn').focus();
+    $('#send-btn').disabled = sendMeta.remaining <= 0;
+    if (sendMeta.remaining > 0) {
+      if (mode === 'password') $('#send-pass').focus();
+      else if (mode === 'otp') $('#send-otp-btn').focus();
+    } else if (mode === 'otp') {
+      updateOtpBtn();
+    }
   } catch (err) {
+    if (gen !== sendGen) return;
     $('#send-about').textContent = errText(err);
+  }
+}
+$('#send-save-btn').addEventListener('click', () => {
+  if (!sendReady) return;
+  triggerDownload(sendReady.url, sendReady.fileName);
+});
+async function finishSendDownload(pending, gen, sub) {
+  const status = $('#send-status'), err = $('#err-send'), btn = $('#send-btn');
+  try {
+    PG.show('Downloading and decrypting', 0, sub);
+    const out = await streamDownload(pending.url, 'The download didn\u2019t finish.', (rd, write, total) =>
+      C.openSendStream(pending.secret, pending.pw, pending.salt, pending.iterations,
+        { name: pending.name, sha256: pending.sha256 }, rd, write,
+        (p) => PG.show('Downloading and decrypting', p, sub), total));
+    if (gen !== sendGen) return;
+    PG.hide();
+    if (sendPending === pending) clearSendPending();
+    clearSendReady();
+    sendReady = { url: URL.createObjectURL(out.blob), fileName: out.fileName, sha256: out.sha256 };
+    triggerDownload(sendReady.url, sendReady.fileName);
+    resetSendBtn();
+    showSendReady();
+    if (sendMeta?.authMode === 'otp' && sendMeta.remaining <= 0) $('#send-otp-btn').disabled = true;
+  } catch (ex) {
+    if (gen !== sendGen) return;
+    PG.hide();
+    status.textContent = '';
+    if (sendPending === pending && Date.now() < pending.expiresAt) {
+      btn.textContent = 'Retry download';
+      btn.disabled = false;
+      err.textContent = ['NotReadableError', 'NotFoundError', 'QuotaExceededError'].includes(ex?.name)
+        ? errText(ex)
+        : 'The download didn\u2019t finish. Tap Retry download below \u2014 don\u2019t reload this page.';
+    } else {
+      if (sendPending === pending) clearSendPending();
+      resetSendBtn();
+      err.textContent = sendMeta?.remaining > 0
+        ? 'The download didn\u2019t finish and the temporary link expired. Start the download again.'
+        : 'The download didn\u2019t finish and the temporary link expired. No downloads are left for this link. Ask the Election Commission to send a new link.';
+    }
   }
 }
 $('#send-otp-btn').addEventListener('click', async () => {
@@ -1405,22 +1573,46 @@ $('#send-otp-btn').addEventListener('click', async () => {
 });
 $('#f-send').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const status = $('#send-status'), err = $('#err-send'), btn = $('#send-btn');
+  err.textContent = '';
+  if (sendPending) {
+    if (Date.now() >= sendPending.expiresAt) {
+      clearSendPending();
+      resetSendBtn();
+      err.textContent = sendMeta?.remaining > 0
+        ? 'The temporary download link expired. Start the download again.'
+        : 'The temporary download link expired and no downloads are left for this link. Ask the Election Commission to send a new link.';
+      return;
+    }
+    const pending = sendPending;
+    const gen = sendGen;
+    const sub = fmtSize(sendMeta?.size || 0);
+    btn.disabled = true;
+    status.textContent = '';
+    $('#send-save-btn').hidden = true;
+    await finishSendDownload(pending, gen, sub);
+    return;
+  }
   if (!sendMeta || sendMeta.remaining <= 0) return;
+  const gen = sendGen;
   const [id, secret] = location.hash.replace('#send-', '').split('.');
   const mode = sendMeta.authMode || (sendMeta.hasPassword ? 'password' : 'none');
   const pw = mode === 'password' ? $('#send-pass').value : '';
   const otp = mode === 'otp' ? $('#send-otp-code').value.replace(/\D/g, '') : '';
-  const status = $('#send-status'), err = $('#err-send');
-  err.textContent = '';
   if (mode === 'password' && !pw) { err.textContent = 'Enter the password.'; return; }
   if (mode === 'otp' && !/^\d{6}$/.test(otp)) { err.textContent = 'Enter the 6-digit code from the email.'; return; }
+  let pending = null;
   try {
-    $('#send-btn').disabled = true;
+    btn.disabled = true;
+    btn.textContent = 'Download';
+    $('#send-save-btn').hidden = true;
     const sub = fmtSize(sendMeta.size);
     status.textContent = '';
     PG.show(mode === 'password' ? 'Checking the password…' : mode === 'otp' ? 'Checking the code…' : 'Checking the link…', null, sub);
     const access = await C.sendAccess(secret, pw, sendMeta.salt, sendMeta.iterations);
+    if (gen !== sendGen) { PG.hide(); return; }
     const r = await api.sendOpen({ id, access, ...(mode === 'otp' ? { otp } : {}) });
+    if (gen !== sendGen) { PG.hide(); return; }
     sendMeta.remaining -= 1;
     renderSendAbout();
     if (mode === 'otp') {
@@ -1429,19 +1621,24 @@ $('#f-send').addEventListener('submit', async (e) => {
       $('#send-otp-status').textContent = sendMeta.remaining > 0 ? 'Request a new code for the next download.' : '';
       updateOtpBtn();
     }
-    PG.show('Downloading and decrypting', 0, sub);
-    const out = await streamDownload(r.url, 'The download didn\u2019t finish. Reload the page and try again.', (rd, write, total) =>
-      C.openSendStream(secret, pw, sendMeta.salt, sendMeta.iterations, { name: r.name, sha256: r.sha256 }, rd, write,
-        (p) => PG.show('Downloading and decrypting', p, sub), total));
-    PG.hide();
-    saveBlob(out.blob, out.fileName);
-    status.innerHTML = `Saved <b>${esc(out.fileName)}</b>. Fingerprint <span class="mono">${out.sha256.slice(0, 16)}\u2026</span> matches what was sent.`;
-    if (sendMeta.remaining > 0) $('#send-btn').disabled = false;
-    else if (mode === 'otp') $('#send-otp-btn').disabled = true;
+    pending = {
+      url: r.url,
+      name: r.name,
+      sha256: r.sha256,
+      secret,
+      pw,
+      salt: sendMeta.salt,
+      iterations: sendMeta.iterations,
+      expiresAt: Date.now() + 4.5 * 60e3,
+    };
+    sendPending = pending;
+    await finishSendDownload(pending, gen, sub);
   } catch (ex) {
+    if (gen !== sendGen) return;
     PG.hide();
-    if (sendMeta.remaining > 0) $('#send-btn').disabled = false;
+    resetSendBtn();
     status.textContent = '';
+    if (!sendPending && sendReady) showSendReady();
     err.textContent = errText(ex);
   }
 });
