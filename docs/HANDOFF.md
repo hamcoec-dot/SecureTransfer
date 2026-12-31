@@ -17,14 +17,16 @@ test back end with `?staging`.
 | One `api` function (faster first load) | 2026-11-09 |
 | "Resend invite", "Make / Remove administrator" | 2026-12-11 |
 | Files up to 2 GB | 2026-12-14 |
+| Quick send email code, auto-email link, status, re-save & retry | 2026-12-31 |
 
-Feature work requested so far is finished. No pull requests were open on 2026-12-27.
+Feature work requested so far is finished. No pull requests were open on 2026-12-31.
 
 ## Open items
 None is urgent.
 - The owner still needed to add a passkey on the live site (noted 2026-11-08).
 - Not verified on real Identity Platform: whether an older setup link stops working after "Resend invite". The
   emulator keeps it working. The page makes no claim either way, so keep it that way until tested.
+- Optional: bump google-github-actions/auth and setup-gcloud in deploy-target.yml (routine Node 20 deprecation notice).
 
 Settled (2026-12-31): `preview.html` and `CLAUDE.md` removed; Firestore TTL backstop stays off (`"ttl": false` in
 `firestore.indexes.json`, step removed from `docs/DEPLOY.md`); administrators keep both `@govotehamiltontn.gov` and
