@@ -1141,6 +1141,7 @@ async function downloadFile(id, recoveryKey = null) {
   try {
     PG.show(`Getting ${nm} ready…`, null, sub);
     const r = await api.getDownload({ folder: f.id, file: id, useRecovery: !!recoveryKey });
+    if (!S.user) { PG.hide(); return; }
     pending = {
       url: r.url,
       sealed: { keys: r.keys, name: r.name, sha256: r.sha256 },
@@ -1186,11 +1187,16 @@ async function downloadFile(id, recoveryKey = null) {
     if (pendingFolderDownload === pending) clearPendingFolderDownload();
     if (!S.user) return;
     clearLastDownload();
-    lastDownload = { url: URL.createObjectURL(out.blob), fileName: out.fileName, sha256: out.sha256 };
+    const item = { url: URL.createObjectURL(out.blob), fileName: out.fileName, sha256: out.sha256 };
+    lastDownload = item;
     PG.hide();
-    triggerDownload(lastDownload.url, lastDownload.fileName);
+    triggerDownload(item.url, item.fileName);
     if (pending.singleUse) render(true);
-    await showFileReadyDialog(lastDownload);
+    try {
+      await showFileReadyDialog(item);
+    } finally {
+      if (lastDownload === item) clearLastDownload();
+    }
   } catch (err) {
     if (pendingFolderDownload === pending) clearPendingFolderDownload();
     PG.hide();
@@ -1433,11 +1439,14 @@ function showSendReady() {
   $('#send-status').innerHTML = `Your file <b>${esc(sendReady.fileName)}</b> is ready. Fingerprint <span class="mono">${sendReady.sha256.slice(0, 16)}\u2026</span> matches what was sent. If the download didn\u2019t start or you clicked Cancel, tap <b>Save file again</b> below \u2014 don\u2019t close or reload this page yet.`;
   const b = $('#send-save-btn');
   if (b) {
+    const noMore = !sendMeta || sendMeta.remaining <= 0;
     b.hidden = false;
-    b.classList.toggle('primary', !sendMeta || sendMeta.remaining <= 0);
+    b.classList.toggle('primary', noMore);
+    if (noMore) b.focus();
   }
 }
-addEventListener('pagehide', () => {
+addEventListener('pagehide', (e) => {
+  if (e.persisted) return;
   const hadSendReady = !!sendReady;
   clearSendReady();
   if (hadSendReady) { const st = $('#send-status'); if (st) st.textContent = ''; }
@@ -1473,7 +1482,7 @@ async function showSendPage() {
   sendGen += 1;
   const gen = sendGen;
   clearOtpTimer(); otpCooldownUntil = 0; otpRemainingSends = null; sendMeta = null;
-  clearSendReady(); clearSendPending();
+  clearSendReady(); clearSendPending(); PG.hide();
   $('#app').hidden = true; $('#signin').hidden = true; $('#dropoff').hidden = true; $('#sendpage').hidden = false;
   $('#err-send').textContent = ''; $('#send-status').textContent = ''; $('#send-otp-status').textContent = '';
   $('#send-otp-code').value = ''; $('#send-pass').value = '';
@@ -1514,7 +1523,7 @@ async function finishSendDownload(pending, gen, sub) {
     const out = await streamDownload(pending.url, 'The download didn\u2019t finish.', (rd, write, total) =>
       C.openSendStream(pending.secret, pending.pw, pending.salt, pending.iterations,
         { name: pending.name, sha256: pending.sha256 }, rd, write,
-        (p) => PG.show('Downloading and decrypting', p, sub), total));
+        (p) => { if (gen === sendGen) PG.show('Downloading and decrypting', p, sub); }, total));
     if (gen !== sendGen) return;
     PG.hide();
     if (sendPending === pending) clearSendPending();
@@ -1537,6 +1546,7 @@ async function finishSendDownload(pending, gen, sub) {
     } else {
       if (sendPending === pending) clearSendPending();
       resetSendBtn();
+      if (sendReady) showSendReady();
       err.textContent = sendMeta?.remaining > 0
         ? 'The download didn\u2019t finish and the temporary link expired. Start the download again.'
         : 'The download didn\u2019t finish and the temporary link expired. No downloads are left for this link. Ask the Election Commission to send a new link.';
@@ -1579,6 +1589,7 @@ $('#f-send').addEventListener('submit', async (e) => {
     if (Date.now() >= sendPending.expiresAt) {
       clearSendPending();
       resetSendBtn();
+      if (sendReady) showSendReady();
       err.textContent = sendMeta?.remaining > 0
         ? 'The temporary download link expired. Start the download again.'
         : 'The temporary download link expired and no downloads are left for this link. Ask the Election Commission to send a new link.';
@@ -1610,9 +1621,9 @@ $('#f-send').addEventListener('submit', async (e) => {
     status.textContent = '';
     PG.show(mode === 'password' ? 'Checking the password…' : mode === 'otp' ? 'Checking the code…' : 'Checking the link…', null, sub);
     const access = await C.sendAccess(secret, pw, sendMeta.salt, sendMeta.iterations);
-    if (gen !== sendGen) { PG.hide(); return; }
+    if (gen !== sendGen) return;
     const r = await api.sendOpen({ id, access, ...(mode === 'otp' ? { otp } : {}) });
-    if (gen !== sendGen) { PG.hide(); return; }
+    if (gen !== sendGen) return;
     sendMeta.remaining -= 1;
     renderSendAbout();
     if (mode === 'otp') {
