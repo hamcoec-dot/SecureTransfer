@@ -412,7 +412,7 @@ $('#forgot').addEventListener('click', async () => {
 $('#signout').addEventListener('click', () => signOutNow('Signed out.'));
 async function signOutNow(msg) {
   S.privateKey = null; S.files = {}; S.folders = []; S.foldersP = null;
-  clearLastDownload(); clearPendingFolderDownload(); closeDownloadDialog();
+  clearLastDownload(); clearPendingFolderDownload(); closeDownloadDialog(); PG.hide();
   await clearKeys();
   await signOut(auth).catch(() => {});
   if (msg) toast(msg);
@@ -1158,10 +1158,10 @@ async function downloadFile(id, recoveryKey = null) {
         PG.show(`Downloading and decrypting ${nm}`, 0, sub);
         out = await streamDownload(pending.url, failMsg, (rd, write, total) =>
           C.openFileStream(pending.sealed, pending.keyId, pending.key, rd, write,
-            (p) => PG.show(`Downloading and decrypting ${nm}`, p, sub), total));
+            (p) => { if (S.user && pendingFolderDownload === pending) PG.show(`Downloading and decrypting ${nm}`, p, sub); }, total));
       } catch (dlErr) {
-        PG.hide();
         if (pendingFolderDownload !== pending || !S.user) return;
+        PG.hide();
         if (Date.now() < pending.expiresAt) {
           const retry = await dialog({
             title: 'Download didn\u2019t finish',
@@ -1185,7 +1185,7 @@ async function downloadFile(id, recoveryKey = null) {
       }
     }
     if (pendingFolderDownload === pending) clearPendingFolderDownload();
-    if (!S.user) return;
+    if (!S.user) { PG.hide(); return; }
     clearLastDownload();
     const item = { url: URL.createObjectURL(out.blob), fileName: out.fileName, sha256: out.sha256 };
     lastDownload = item;
