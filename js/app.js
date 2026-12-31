@@ -1426,6 +1426,8 @@ function clearSendReady() {
   sendReady = null;
   const b = $('#send-save-btn');
   if (b) { b.hidden = true; b.classList.remove('primary'); }
+  const d = $('#send-done-btn');
+  if (d) d.hidden = true;
 }
 function clearSendPending() { sendPending = null; }
 function resetSendBtn() {
@@ -1444,7 +1446,22 @@ function showSendReady() {
     b.classList.toggle('primary', noMore);
     if (noMore) b.focus();
   }
+  const d = $('#send-done-btn');
+  if (d) d.hidden = false;
 }
+function shouldWarnBeforeUnload() {
+  if (lastDownload) return true;
+  if (location.hash.startsWith('#send-') && !$('#sendpage')?.hidden) {
+    if (sendReady && (!sendMeta || sendMeta.remaining <= 0)) return true;
+    if (sendPending && Date.now() < sendPending.expiresAt) return true;
+  }
+  return false;
+}
+addEventListener('beforeunload', (e) => {
+  if (!shouldWarnBeforeUnload()) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
 addEventListener('pagehide', (e) => {
   if (e.persisted) return;
   const hadSendReady = !!sendReady;
@@ -1515,6 +1532,11 @@ async function showSendPage() {
 $('#send-save-btn').addEventListener('click', () => {
   if (!sendReady) return;
   triggerDownload(sendReady.url, sendReady.fileName);
+});
+$('#send-done-btn').addEventListener('click', () => {
+  if (!sendReady) return;
+  clearSendReady();
+  $('#send-status').textContent = 'Done. You can safely close this tab.';
 });
 async function finishSendDownload(pending, gen, sub) {
   const status = $('#send-status'), err = $('#err-send'), btn = $('#send-btn');
@@ -1601,6 +1623,7 @@ $('#f-send').addEventListener('submit', async (e) => {
     btn.disabled = true;
     status.textContent = '';
     $('#send-save-btn').hidden = true;
+    $('#send-done-btn').hidden = true;
     await finishSendDownload(pending, gen, sub);
     return;
   }
@@ -1617,6 +1640,7 @@ $('#f-send').addEventListener('submit', async (e) => {
     btn.disabled = true;
     btn.textContent = 'Download';
     $('#send-save-btn').hidden = true;
+    $('#send-done-btn').hidden = true;
     const sub = fmtSize(sendMeta.size);
     status.textContent = '';
     PG.show(mode === 'password' ? 'Checking the password…' : mode === 'otp' ? 'Checking the code…' : 'Checking the link…', null, sub);
