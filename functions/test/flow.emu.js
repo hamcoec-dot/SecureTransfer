@@ -202,6 +202,11 @@ test('quick send OTP: happy path, privacy, static subject, audit rules, cleanup 
   assert.ok(!mail.text.includes('#send-'), 'no link in email');
   assert.ok(!mail.text.includes(sealed.secret), 'no secret in email');
   const code = extractOtp(mail);
+  assert.ok(typeof mail.html === 'string' && mail.html.includes(code), 'OTP HTML includes code');
+  assert.ok(!mail.html.includes('Confidential Ballot Audit'), 'no label in OTP HTML');
+  assert.ok(!mail.html.includes('#send-'), 'no link in OTP HTML');
+  assert.ok(!mail.html.includes(sealed.secret), 'no secret in OTP HTML');
+  assert.ok(!/href=["']?https?:/i.test(mail.html), 'no http(s) anchor links in OTP HTML');
 
   // Non-6-digit / missing code rejected without burning otpAttempts.
   await rejects(call('sendOpen', { id, access, otp: '' }), 'INVALID_ARGUMENT');
@@ -386,6 +391,10 @@ test('quick send link email: happy path, validation, auth, duplicate, lockout, m
   assert.ok(m.text.includes('Send me a code'), 'instructions to request code');
   assert.ok(/\b(EST|EDT)\b/.test(m.text), 'expiry formatted in America/New_York');
   assert.ok(!/\b\d{6}\b/.test(m.text.replace(expectedUrl, '')), 'no 6-digit code in link email');
+  assert.ok(typeof m.html === 'string' && m.html.includes(expectedUrl), 'exact link in HTML');
+  assert.ok(m.html.includes('Confidential Link Label'), 'optional label in HTML');
+  assert.ok(/\b(EST|EDT)\b/.test(m.html), 'expiry timezone in HTML');
+  assert.ok(!/\b\d{6}\b/.test(m.html.replaceAll(expectedUrl, '').replace(/#[0-9a-f]{6}\b/gi, '')), 'no 6-digit code in link HTML');
 
   // Audit records send.link-sent without leaking secret or full link.
   const logs = (await actionsLogged()).filter((e) => e.file === id);
@@ -601,6 +610,7 @@ test('resend invite: a fresh link replaces the old one, only for people who neve
   const { uid } = inv;
   assert.equal((await mailsTo(email)).length, 1);
   assert.match((await mailsTo(email))[0].subject, /invited/);
+  assert.ok(typeof (await mailsTo(email))[0].html === 'string' && (await mailsTo(email))[0].html.includes('oobCode='), 'invite HTML includes oobCode link');
   const first = await lastCode(email);
   assert.ok(await linkWorks(first), 'first link works');
   assert.ok((await db.doc(`users/${uid}`).get()).data().invitedAt > 0);
@@ -710,7 +720,7 @@ test('administrators: staff can be made one and back; at once; never zero, never
   assert.equal((await getAuth().getUser(uid)).customClaims.admin, true);
   assert.equal((await db.doc(`users/${uid}`).get()).data().admin, true);
   assert.match((await mailsTo(email)).at(-1).subject, /now an administrator/);
-  assert.ok((await mailsTo('admin1@example.gov')).some((m) => /administrator change/.test(m.subject)));
+  assert.ok((await mailsTo('admin1@example.gov')).some((m) => /administrator change/.test(m.subject) && typeof m.html === 'string' && m.html.includes('seal-email.png') && m.html.includes('Hamilton County Election Commission')));
   assert.deepEqual(await call('mailStatus', {}, ERIN), { configured: true, sendOtp: true, sendLink: true });
   await rejects(call('setAdmin', { uid: 'admin1', admin: false }, ADMIN), 'FAILED_PRECONDITION'); // not yourself
 
