@@ -21,16 +21,14 @@ test back end with `?staging`.
 Feature work requested so far is finished. No pull requests were open on 2026-12-27.
 
 ## Open items
-None is urgent. Check each before acting; most come from earlier session notes.
-- `docs/DEPLOY.md` step 5 turns on a Firestore TTL for `files` and `messages`, but `firestore.indexes.json` says
-  `"ttl": false`, and each deploy applies that file. Decide which is meant, then make the two agree.
+None is urgent.
 - The owner still needed to add a passkey on the live site (noted 2026-11-08).
 - Not verified on real Identity Platform: whether an older setup link stops working after "Resend invite". The
   emulator keeps it working. The page makes no claim either way, so keep it that way until tested.
-- Administrators may be at either staff domain. A reviewer suggested narrowing it to govotehamiltontn.gov only;
-  the owner was told and can ask for that.
-- `preview.html` is the early design mock with made-up data. It is still published and nothing links to it.
-  Removing it (and its entry in `404.html`) is the owner's call.
+
+Settled (2026-12-31): `preview.html` and `CLAUDE.md` removed; Firestore TTL backstop stays off (`"ttl": false` in
+`firestore.indexes.json`, step removed from `docs/DEPLOY.md`); administrators keep both `@govotehamiltontn.gov` and
+`@hamiltontn.gov`; `actions/checkout` and `actions/setup-node` bumped to v7.
 
 ## Easy to get wrong
 - Sign-in hooks must be registered at their `run.app` addresses. A deploy can register `cloudfunctions.net`

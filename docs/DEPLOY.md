@@ -65,10 +65,6 @@ gcloud resource-manager org-policies set-policy allow.yaml --project=$P
 printf none | gcloud secrets create SMTP_URL --project=$P --data-file=-
 gcloud secrets add-iam-policy-binding SMTP_URL --project=$P --member=serviceAccount:$RUNTIME --role=roles/secretmanager.secretAccessor
 #    later: printf 'smtps://USER:APP-PASSWORD@smtp.example.com:465' | gcloud secrets versions add SMTP_URL --data-file=-
-
-# 5. Firestore TTL backstop on file and message records
-gcloud firestore fields ttls update expiresAt --collection-group=files --enable-ttl --project=$P --async
-gcloud firestore fields ttls update expiresAt --collection-group=messages --enable-ttl --project=$P --async
 ```
 
 ## GitHub settings (once)
