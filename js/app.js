@@ -832,7 +832,7 @@ async function newQuickSend(s) {
         </div></fieldset>
       <div class="field" id="qs-email-field"><label for="qs-email">Recipient email</label><input id="qs-email" name="recipientEmail" type="email" autocomplete="off" placeholder="name@example.com">
         <span class="hint">Used only to send the 6-digit code. Removed from the send after the final download.</span></div>
-      <div class="field" id="qs-pw-field"><label for="qs-pw">Password</label><div class="linkbox"><input id="qs-pw" name="pw" value="${defaultPw}" class="mono" autocomplete="off"></div>
+      <div class="field" id="qs-pw-field"><label for="qs-pw">Password</label><div class="linkbox"><input id="qs-pw" name="pw" value="${defaultPw}" class="mono" autocomplete="off" pattern=".*\\S.*" title="Enter a password with at least one non-space character"></div>
         <span class="hint">Give this to the recipient separately from the link.</span></div>
       <div class="field"><label for="maxDownloads">Downloads allowed</label><select name="maxDownloads" id="maxDownloads"><option value="1" selected>1</option><option value="2">2</option><option value="5">5</option><option value="10">10</option></select></div>
       <div class="field"><label for="days">Delete after</label>${daySelect('days', Math.min(7, s.maxDays), s.maxDays)}</div>`,
@@ -856,6 +856,12 @@ async function newQuickSend(s) {
   const recipientEmail = authMode === 'otp' ? (r.recipientEmail || '').trim().toLowerCase() : '';
   const pw = authMode === 'password' ? (r.pw || '').trim() : '';
   const maxDownloads = authMode === 'otp' ? Math.min(5, Number(r.maxDownloads) || 1) : Number(r.maxDownloads) || 1;
+  if (authMode === 'otp' && !/^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(recipientEmail)) {
+    return toast('Enter a full email address for the recipient.');
+  }
+  if (authMode === 'password' && !pw) {
+    return toast('Enter a password, or choose Link only.');
+  }
   const file = document.getElementById('qs-file').files[0];
   if (!file) return toast('Choose a file.');
   if (file.size > MAX || !ALLOWED.includes(extOf(file.name))) return toast('Files must be under 2 GB and a document, spreadsheet, image, text or zip file.');
@@ -1299,6 +1305,14 @@ function startOtpCooldown(seconds = 60) {
   updateOtpBtn();
   otpTimer = setInterval(updateOtpBtn, 1000);
 }
+function renderSendAbout() {
+  if (!sendMeta) return;
+  const leftTxt = sendMeta.remaining <= 0 ? 'no downloads left'
+    : sendMeta.remaining === 1 ? 'can be downloaded once'
+      : `${sendMeta.remaining} downloads left`;
+  $('#send-about').innerHTML = `${sendMeta.label ? `<b>${esc(sendMeta.label)}</b><br>` : ''}${fmtSize(sendMeta.size)} · ` +
+    `${leftTxt} · available until ${fmtDate(sendMeta.expiresAt)}`;
+}
 async function showSendPage() {
   clearOtpTimer(); otpCooldownUntil = 0; otpRemainingSends = null; sendMeta = null;
   $('#app').hidden = true; $('#signin').hidden = true; $('#dropoff').hidden = true; $('#sendpage').hidden = false;
@@ -1312,8 +1326,7 @@ async function showSendPage() {
     sendMeta = await api.sendInfo({ id });
     const mode = sendMeta.authMode || (sendMeta.hasPassword ? 'password' : 'none');
     sendMeta.authMode = mode;
-    $('#send-about').innerHTML = `${sendMeta.label ? `<b>${esc(sendMeta.label)}</b><br>` : ''}${fmtSize(sendMeta.size)} · ` +
-      `${sendMeta.remaining === 1 ? 'can be downloaded once' : `${sendMeta.remaining} downloads left`} · available until ${fmtDate(sendMeta.expiresAt)}`;
+    renderSendAbout();
     $('#send-pass-field').hidden = mode !== 'password';
     $('#send-otp-box').hidden = mode !== 'otp';
     $('#send-btn').disabled = false;
@@ -1324,7 +1337,8 @@ async function showSendPage() {
   }
 }
 $('#send-otp-btn').addEventListener('click', async () => {
-  if (!sendMeta || sendMeta.authMode !== 'otp' || sendMeta.remaining <= 0) return;
+  const meta = sendMeta;
+  if (!meta || meta.authMode !== 'otp' || meta.remaining <= 0) return;
   const [id, secret] = location.hash.replace('#send-', '').split('.');
   if (!id || !secret) return;
   const err = $('#err-send'), otpStatus = $('#send-otp-status');
@@ -1332,8 +1346,10 @@ $('#send-otp-btn').addEventListener('click', async () => {
   try {
     $('#send-otp-btn').disabled = true;
     $('#send-otp-btn').textContent = 'Sending code…';
-    const access = await C.sendAccess(secret, '', sendMeta.salt, sendMeta.iterations);
+    const access = await C.sendAccess(secret, '', meta.salt, meta.iterations);
+    if (sendMeta !== meta) return;
     const r = await api.sendOtp({ id, access });
+    if (sendMeta !== meta) return;
     otpRemainingSends = r.remainingSends;
     const leftTxt = r.remainingSends === 0
       ? 'No more codes can be sent for this download.'
@@ -1342,6 +1358,7 @@ $('#send-otp-btn').addEventListener('click', async () => {
     startOtpCooldown(r.cooldownSeconds || 60);
     $('#send-otp-code').focus();
   } catch (ex) {
+    if (sendMeta !== meta) return;
     otpStatus.textContent = '';
     err.textContent = errText(ex);
     updateOtpBtn();
@@ -1366,6 +1383,7 @@ $('#f-send').addEventListener('submit', async (e) => {
     const access = await C.sendAccess(secret, pw, sendMeta.salt, sendMeta.iterations);
     const r = await api.sendOpen({ id, access, ...(mode === 'otp' ? { otp } : {}) });
     sendMeta.remaining -= 1;
+    renderSendAbout();
     if (mode === 'otp') {
       $('#send-otp-code').value = '';
       clearOtpTimer(); otpCooldownUntil = 0; otpRemainingSends = null;

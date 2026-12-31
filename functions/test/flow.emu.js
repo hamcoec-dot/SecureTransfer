@@ -250,6 +250,26 @@ test('quick send OTP: replay blocked, multi-download resets cycle & cooldown, ex
   assert.equal((await db.doc(`sends/${clampedId}`).get()).data().recipientEmail, 'otp-clamp@example.gov');
   await call('deleteSend', { id: clampedId }, ADMIN);
 
+  // Non-otp mode ignores recipientEmail completely.
+  const noneFid = C.b64url(crypto.getRandomValues(new Uint8Array(12)));
+  await put(`sends/admin1/${noneFid}`, badSealed.ciphertext);
+  const { id: noneId } = await call('createSend', { fileId: noneFid, name: badSealed.name, sha256: badSealed.sha256, size: 1, keys: badSealed.keys, ext: 'pdf',
+    accessHash: badSealed.accessHash, salt: badSealed.salt, iterations: badSealed.iterations, authMode: 'none', recipientEmail: 'should-ignore@example.gov', days: 7 }, ADMIN);
+  const noneDoc = (await db.doc(`sends/${noneId}`).get()).data();
+  assert.equal(noneDoc.authMode, 'none');
+  assert.equal('recipientEmail' in noneDoc, false, 'non-otp ignores recipientEmail');
+  await call('deleteSend', { id: noneId }, ADMIN);
+
+  // sendOtp clamps otpExpiresAt to d.expiresAt when < 10 min remain on the send.
+  const shortExp = Date.now() + 3 * 60e3;
+  const sc = await makeOtpSend('otp-short@example.gov', { maxDownloads: 1 });
+  const scAccess = await C.sendAccess(sc.sealed.secret, '', sc.sealed.salt, sc.sealed.iterations);
+  await db.doc(`sends/${sc.id}`).update({ expiresAt: Timestamp.fromMillis(shortExp) });
+  const scRes = await call('sendOtp', { id: sc.id, access: scAccess });
+  assert.equal(scRes.expiresAt, shortExp, 'OTP expiry clamped to send expiry');
+  assert.equal((await db.doc(`sends/${sc.id}`).get()).data().otpExpiresAt, shortExp);
+  await call('deleteSend', { id: sc.id }, ADMIN);
+
   // maxDownloads = 2: cooldown, resend replay blocked, download 1 resets cycle & cooldown, download 2 works immediately.
   const email = 'otp2@example.gov';
   const { id, sealed } = await makeOtpSend(email, { maxDownloads: 2, text: 'twice' });
