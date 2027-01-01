@@ -54,8 +54,8 @@ function renderButton(label, url) {
   return (
     '<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:22px 0 18px 0;">' +
       '<tr>' +
-        '<td align="center" bgcolor="#1e3a8a" style="background-color:#1e3a8a;border-radius:6px;mso-padding-alt:12px 22px;">' +
-          `<a href="${safeHref}" style="display:inline-block;padding:12px 22px;font-family:${FONT_UI};font-size:15px;font-weight:700;line-height:1.2;color:#ffffff;text-decoration:none;border-radius:6px;border:1px solid #1e3a8a;">${escapeHtml(label)}</a>` +
+        '<td align="center" bgcolor="#1e3a8a" style="background-color:#1e3a8a;border-radius:6px;mso-padding-alt:13px 26px;">' +
+          `<a href="${safeHref}" style="display:inline-block;padding:13px 26px;font-family:${FONT_UI};font-size:16px;font-weight:700;line-height:1.2;color:#ffffff;text-decoration:none;border-radius:6px;border:1px solid #1e3a8a;">${escapeHtml(label)}</a>` +
         '</td>' +
       '</tr>' +
     '</table>'
@@ -67,7 +67,7 @@ function renderFallbackLink(url, intro = 'If the button doesn’t work, copy and
   if (!href) return '';
   const safeHref = escapeHtml(href);
   return (
-    `<p style="margin:14px 0 0 0;font-size:12px;line-height:1.5;color:#4a5670;">${escapeHtml(intro)}<br>` +
+    `<p style="margin:14px 0 0 0;font-size:13px;line-height:1.55;color:#4a5670;">${escapeHtml(intro)}<br>` +
     `<a href="${safeHref}" style="color:#1e3a8a;text-decoration:underline;word-break:break-all;">${safeHref}</a></p>`
   );
 }
@@ -76,11 +76,11 @@ function renderInfoBox(rows) {
   const valid = rows.filter(([, v]) => v !== '' && v != null);
   if (!valid.length) return '';
   const trs = valid.map(([k, v], i) => {
-    const padTop = i === 0 ? '0' : '8px';
+    const padTop = i === 0 ? '0' : '10px';
     return (
       '<tr>' +
-        `<td valign="top" style="padding:${padTop} 12px 0 0;font-size:13px;font-weight:700;line-height:1.45;color:#4a5670;white-space:nowrap;">${escapeHtml(k)}</td>` +
-        `<td valign="top" style="padding:${padTop} 0 0 0;font-size:14px;line-height:1.45;color:#0f172a;word-break:break-word;">${escapeHtml(v)}</td>` +
+        `<td width="1%" valign="top" style="padding:${padTop} 20px 0 0;font-size:14px;font-weight:700;line-height:1.45;color:#4a5670;white-space:nowrap;">${escapeHtml(k)}</td>` +
+        `<td valign="top" style="padding:${padTop} 0 0 0;font-size:15px;line-height:1.45;color:#0f172a;word-break:break-word;">${escapeHtml(v)}</td>` +
       '</tr>'
     );
   }).join('');
@@ -102,7 +102,7 @@ export function renderEmail({ subject, preheader, heading, bodyHtml = '', stagin
   const safeHeading = escapeHtml(cleanSubject(heading || subject));
   const stagingRow = staging
     ? '<tr>' +
-        '<td style="padding:10px 28px;background-color:#fdf3e2;border-bottom:1px solid #f0d7a7;font-size:13px;font-weight:700;line-height:1.4;color:#a15c07;">' +
+        '<td style="padding:10px 32px;background-color:#fdf3e2;border-bottom:1px solid #f0d7a7;font-size:14px;font-weight:700;line-height:1.4;color:#a15c07;">' +
           escapeHtml(STAGING_BANNER) +
         '</td>' +
       '</tr>'
@@ -122,19 +122,19 @@ export function renderEmail({ subject, preheader, heading, bodyHtml = '', stagin
       `<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;">${safePreheader}</div>` +
       '<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" bgcolor="#f4f6fb" style="background-color:#f4f6fb;">' +
         '<tr>' +
-          '<td align="center" style="padding:24px 12px;">' +
-            '<!--[if mso]><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="560" align="center"><tr><td><![endif]-->' +
-            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width:560px;background-color:#ffffff;border:1px solid #d9e0ee;border-radius:10px;border-collapse:separate;overflow:hidden;">' +
+          '<td align="center" style="padding:28px 16px;">' +
+            '<!--[if mso]><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="640" align="center"><tr><td><![endif]-->' +
+            '<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="max-width:640px;background-color:#ffffff;border:1px solid #d9e0ee;border-radius:10px;border-collapse:separate;overflow:hidden;">' +
               '<tr>' +
-                '<td bgcolor="#13286b" style="padding:18px 28px;background-color:#13286b;">' +
+                '<td bgcolor="#13286b" style="padding:18px 32px;background-color:#13286b;">' +
                   '<table role="presentation" cellpadding="0" cellspacing="0" border="0">' +
                     '<tr>' +
                       '<td valign="middle" style="padding:0 12px 0 0;">' +
-                        `<img src="${escapeHtml(SEAL_URL)}" alt="HCEC" width="38" height="38" style="display:block;width:38px;height:38px;border:0;border-radius:50%;background-color:#002147;color:#ffffff;font-size:10px;font-weight:700;line-height:38px;text-align:center;">` +
+                        `<img src="${escapeHtml(SEAL_URL)}" alt="HCEC" width="42" height="42" style="display:block;width:42px;height:42px;border:0;border-radius:50%;background-color:#002147;color:#ffffff;font-size:10px;font-weight:700;line-height:42px;text-align:center;">` +
                       '</td>' +
                       '<td valign="middle">' +
-                        `<div style="font-family:${FONT_UI};font-size:16px;font-weight:800;line-height:1.2;color:#ffffff;letter-spacing:0.01em;">Secure Transfer</div>` +
-                        `<div style="font-family:${FONT_UI};font-size:12px;line-height:1.3;color:#a9b6dc;padding-top:2px;">Hamilton County Election Commission</div>` +
+                        `<div style="font-family:${FONT_UI};font-size:18px;font-weight:800;line-height:1.2;color:#ffffff;letter-spacing:0.01em;">Secure Transfer</div>` +
+                        `<div style="font-family:${FONT_UI};font-size:13px;line-height:1.3;color:#a9b6dc;padding-top:2px;">Hamilton County Election Commission</div>` +
                       '</td>' +
                     '</tr>' +
                   '</table>' +
@@ -145,16 +145,16 @@ export function renderEmail({ subject, preheader, heading, bodyHtml = '', stagin
               '</tr>' +
               stagingRow +
               '<tr>' +
-                '<td style="padding:28px 28px 24px 28px;">' +
-                  `<h2 style="margin:0 0 14px 0;font-family:${FONT_UI};font-size:20px;font-weight:800;line-height:1.3;color:#0f172a;">${safeHeading}</h2>` +
+                '<td style="padding:30px 32px 26px 32px;">' +
+                  `<h2 style="margin:0 0 16px 0;font-family:${FONT_UI};font-size:22px;font-weight:800;line-height:1.3;color:#0f172a;">${safeHeading}</h2>` +
                   String(bodyHtml ?? '') +
                 '</td>' +
               '</tr>' +
               '<tr>' +
-                '<td bgcolor="#eef2fa" style="padding:16px 28px;background-color:#eef2fa;border-top:1px solid #d9e0ee;">' +
-                  `<p style="margin:0;font-family:${FONT_UI};font-size:12px;line-height:1.5;color:#4a5670;"><strong style="color:#13286b">Hamilton County Election Commission</strong> &middot; Secure Transfer</p>` +
-                  `<p style="margin:2px 0 0 0;font-family:${FONT_UI};font-size:12px;line-height:1.5;color:#4a5670;">700 River Terminal Road, Chattanooga, TN 37406 &middot; <a href="tel:+14232098683" style="color:#1e3a8a;text-decoration:none">423-209-8683 (VOTE)</a> &middot; <a href="mailto:vote@hamiltontn.gov" style="color:#1e3a8a;text-decoration:none">vote@hamiltontn.gov</a></p>` +
-                  `<p style="margin:2px 0 0 0;font-family:${FONT_UI};font-size:12px;line-height:1.5;color:#4a5670;">This is an automated message &mdash; please do not reply directly.</p>` +
+                '<td bgcolor="#eef2fa" style="padding:16px 32px;background-color:#eef2fa;border-top:1px solid #d9e0ee;">' +
+                  `<p style="margin:0;font-family:${FONT_UI};font-size:13px;line-height:1.6;color:#4a5670;"><strong style="color:#13286b">Hamilton County Election Commission</strong> &middot; Secure Transfer</p>` +
+                  `<p style="margin:2px 0 0 0;font-family:${FONT_UI};font-size:13px;line-height:1.6;color:#4a5670;">700 River Terminal Road, Chattanooga, TN 37406 &middot; <a href="tel:+14232098683" style="color:#1e3a8a;text-decoration:none">423-209-8683 (VOTE)</a> &middot; <a href="mailto:vote@hamiltontn.gov" style="color:#1e3a8a;text-decoration:none">vote@hamiltontn.gov</a></p>` +
+                  `<p style="margin:2px 0 0 0;font-family:${FONT_UI};font-size:13px;line-height:1.6;color:#4a5670;">This is an automated message &mdash; please do not reply directly.</p>` +
                 '</td>' +
               '</tr>' +
             '</table>' +
@@ -181,7 +181,7 @@ export function notificationEmail({ subject, body, portalUrl, staging = false })
   const preheader = bodyStr.replace(/\s+/g, ' ').slice(0, 140) || heading;
 
   const bodyHtml =
-    `<p style="margin:0;font-size:15px;line-height:1.6;color:#0f172a;">${escapeMultiline(bodyStr)}</p>` +
+    `<p style="margin:0;font-size:16px;line-height:1.6;color:#0f172a;">${escapeMultiline(bodyStr)}</p>` +
     renderButton('Open Secure Transfer', safePortalUrl) +
     renderFallbackLink(safePortalUrl);
 
@@ -212,10 +212,10 @@ export function passwordActionEmail({ email, invited = false, url, staging = fal
     (isInvite ? ' After setting your password you will set up an authenticator app.' : ' If you didn’t ask for this, you can ignore this email.');
 
   const bodyHtml =
-    `<p style="margin:0;font-size:15px;line-height:1.6;color:#0f172a;">${escapeHtml(intro)}</p>` +
+    `<p style="margin:0;font-size:16px;line-height:1.6;color:#0f172a;">${escapeHtml(intro)}</p>` +
     renderInfoBox([['Account', cleanEmail]]) +
     renderButton(buttonLabel, safeUrl) +
-    `<p style="margin:0;font-size:14px;line-height:1.6;color:#4a5670;">${escapeHtml(expiryNote)}</p>` +
+    `<p style="margin:0;font-size:15px;line-height:1.6;color:#4a5670;">${escapeHtml(expiryNote)}</p>` +
     renderFallbackLink(safeUrl);
 
   const textParts = [
@@ -245,16 +245,16 @@ export function otpCodeEmail({ code, staging = false }) {
   const ignoreNote = 'If you didn’t expect this email, you can ignore it.';
 
   const bodyHtml =
-    '<p style="margin:0;font-size:15px;line-height:1.6;color:#0f172a;">Use this 6-digit code to verify your download:</p>' +
+    '<p style="margin:0;font-size:16px;line-height:1.6;color:#0f172a;">Use this 6-digit code to verify your download:</p>' +
     '<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:20px 0;">' +
       '<tr>' +
-        '<td align="center" bgcolor="#eef2fa" style="padding:20px 16px;background-color:#eef2fa;border:1px solid #d9e0ee;border-radius:8px;">' +
-          `<div style="font-family:${FONT_MONO};font-size:32px;font-weight:700;letter-spacing:0.32em;padding-left:0.32em;line-height:1.2;color:#13286b;">${escapeHtml(cleanCode)}</div>` +
+        '<td align="center" bgcolor="#eef2fa" style="padding:24px 16px;background-color:#eef2fa;border:1px solid #d9e0ee;border-radius:8px;">' +
+          `<div style="font-family:${FONT_MONO};font-size:36px;font-weight:700;letter-spacing:0.32em;padding-left:0.32em;line-height:1.2;color:#13286b;">${escapeHtml(cleanCode)}</div>` +
         '</td>' +
       '</tr>' +
     '</table>' +
-    `<p style="margin:0 0 12px 0;font-size:14px;line-height:1.6;color:#0f172a;">${escapeHtml(instructions)}</p>` +
-    `<p style="margin:0;font-size:13px;line-height:1.5;color:#4a5670;">${escapeHtml(ignoreNote)}</p>`;
+    `<p style="margin:0 0 12px 0;font-size:15px;line-height:1.6;color:#0f172a;">${escapeHtml(instructions)}</p>` +
+    `<p style="margin:0;font-size:14px;line-height:1.55;color:#4a5670;">${escapeHtml(ignoreNote)}</p>`;
 
   const text =
     stagingTextPrefix(staging) +
@@ -304,11 +304,11 @@ export function quickSendLinkEmail({ url, label = '', expiresText = '', limitTex
   if (cleanLimit) infoRows.push(['Limit', cleanLimit]);
 
   const bodyHtml =
-    '<p style="margin:0;font-size:15px;line-height:1.6;color:#0f172a;">The Hamilton County Election Commission sent you a file securely.</p>' +
+    '<p style="margin:0;font-size:16px;line-height:1.6;color:#0f172a;">The Hamilton County Election Commission sent you a file securely.</p>' +
     renderInfoBox(infoRows) +
     renderButton('Open download link', safeUrl) +
-    `<p style="margin:0 0 12px 0;font-size:14px;line-height:1.6;color:#0f172a;">${escapeHtml(codeNote)}</p>` +
-    `<p style="margin:0;font-size:13px;line-height:1.5;color:#4a5670;">${escapeHtml(ignoreNote)}</p>` +
+    `<p style="margin:0 0 12px 0;font-size:15px;line-height:1.6;color:#0f172a;">${escapeHtml(codeNote)}</p>` +
+    `<p style="margin:0;font-size:14px;line-height:1.55;color:#4a5670;">${escapeHtml(ignoreNote)}</p>` +
     renderFallbackLink(safeUrl);
 
   const textParts = [stagingTextPrefix(staging) + 'The Hamilton County Election Commission sent you a file securely.'];

@@ -31,14 +31,25 @@ function assertShell(html, { staging = false } = {}) {
   assert.ok(html.includes('#13286b'));
   assert.ok(html.includes('#f0b25c'));
   assert.ok(html.includes('#eef2fa'));
-  assert.ok(html.includes('<!--[if mso]><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="560" align="center"><tr><td><![endif]-->'));
+  assert.ok(html.includes('padding:28px 16px;'));
+  assert.ok(html.includes('<!--[if mso]><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="640" align="center"><tr><td><![endif]-->'));
+  assert.ok(html.includes('max-width:640px;'));
   assert.ok(html.includes('<!--[if mso]></td></tr></table><![endif]-->'));
+  assert.ok(html.includes('padding:18px 32px;'));
+  assert.ok(html.includes('padding:30px 32px 26px 32px;'));
   assert.ok(html.includes(`src="${SEAL_URL}"`));
   assert.ok(html.includes('alt="HCEC"'));
-  assert.ok(html.includes('width="38" height="38"'));
+  assert.ok(html.includes('width="42" height="42"'));
+  assert.ok(html.includes('width:42px;height:42px;'));
   assert.ok(html.includes('border-radius:50%'));
   assert.ok(html.includes('#002147'));
-  assert.ok(html.includes('color:#ffffff;font-size:10px;font-weight:700;line-height:38px;text-align:center;'));
+  assert.ok(html.includes('color:#ffffff;font-size:10px;font-weight:700;line-height:42px;text-align:center;'));
+  assert.ok(html.includes('font-size:18px;font-weight:800;'));
+  assert.ok(html.includes('font-size:13px;line-height:1.3;color:#a9b6dc;'));
+  assert.ok(html.includes('font-size:22px;font-weight:800;'));
+  assert.ok(html.includes('margin:0 0 16px 0;'));
+  assert.ok(html.includes('padding:16px 32px;background-color:#eef2fa;'));
+  assert.ok(html.includes('font-size:13px;line-height:1.6;color:#4a5670;"><strong style="color:#13286b">Hamilton County Election Commission</strong>'));
   assert.ok(html.includes('<strong style="color:#13286b">Hamilton County Election Commission</strong> &middot; Secure Transfer'));
   assert.ok(html.includes(FOOTER_ADDRESS));
   assert.ok(html.includes('href="tel:+14232098683"'));
@@ -47,6 +58,9 @@ function assertShell(html, { staging = false } = {}) {
   assert.ok(html.includes(FOOTER_EMAIL));
   assert.ok(html.includes('This is an automated message &mdash; please do not reply directly.'));
   assert.equal(html.includes(STAGING_TEXT), staging);
+  if (staging) {
+    assert.ok(html.includes('padding:10px 32px;background-color:#fdf3e2;border-bottom:1px solid #f0d7a7;font-size:14px;'));
+  }
   assert.ok(!html.includes('<script'), 'no script tags');
   assert.ok(!html.includes('<img src=x'), 'no unescaped img injection');
 }
@@ -134,7 +148,11 @@ test('notificationEmail: strips prefix from heading only, converts newlines afte
   assert.ok(h2.startsWith('New file in &quot;&lt;script&gt;'));
   assert.ok(prod.html.includes('Line 1 &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&lt;img src=x onerror=alert(&#39;1&#39;)&gt;&amp;<br>Line 2 &amp; more<br>Line 3'));
   assert.ok(prod.html.includes(`href="${PORTAL}"`));
-  assert.ok(prod.html.includes('mso-padding-alt:12px 22px;'), 'Outlook button padding rule present');
+  assert.ok(prod.html.includes('font-size:16px;line-height:1.6;color:#0f172a;'), 'primary body text is 16px');
+  assert.ok(prod.html.includes('mso-padding-alt:13px 26px;'), 'Outlook button padding rule present');
+  assert.ok(prod.html.includes('padding:13px 26px;'), 'button link padding updated');
+  assert.ok(prod.html.includes('font-size:16px;font-weight:700;'), 'button text is 16px');
+  assert.ok(prod.html.includes('font-size:13px;line-height:1.55;color:#4a5670;'), 'fallback link text is 13px');
   assert.ok(prod.html.includes('Open Secure Transfer'));
   assert.ok(prod.text.includes(PORTAL));
 
@@ -167,6 +185,8 @@ test('passwordActionEmail: invite and reset subjects, oobCode link preserved, em
   assert.ok(inv.html.includes('oobCode=TEST_OOB_123%3D'));
   assert.ok(inv.html.includes('href="https://govotehamiltontn.gov/SecureTransfer/?staging&amp;mode=resetPassword&amp;oobCode=TEST_OOB_123%3D"'));
   assert.ok(inv.html.includes('bob+&lt;script&gt;'));
+  assert.ok(inv.html.includes('font-size:15px;line-height:1.6;color:#4a5670;'), 'secondary note is 15px');
+  assert.ok(inv.html.includes('<td width="1%" valign="top" style="padding:0 20px 0 0;font-size:14px;font-weight:700;line-height:1.45;color:#4a5670;white-space:nowrap;">Account</td>'), 'info box label cell stays tight');
   assert.ok(inv.text.includes(url));
 
   const reset = passwordActionEmail({ email: 'bob@example.gov', invited: false, url: `${PORTAL}?mode=resetPassword&oobCode=RST_99`, staging: false });
@@ -191,7 +211,10 @@ test('otpCodeEmail: static subject, big monospace box, NO label/link/secret', ()
   assertShell(m.html, { staging: false });
   assertTextFooter(m.text, { staging: false });
   assert.ok(m.html.includes('042918'));
-  assert.ok(m.html.includes('font-size:32px'));
+  assert.ok(m.html.includes('font-size:36px'));
+  assert.ok(m.html.includes('padding:24px 16px;'));
+  assert.ok(m.html.includes('font-size:15px;line-height:1.6;color:#0f172a;'));
+  assert.ok(m.html.includes('font-size:14px;line-height:1.55;color:#4a5670;'));
   assert.ok(m.html.includes('letter-spacing:0.32em'));
   assert.ok(m.html.includes('IBM Plex Mono'));
   assert.ok(m.text.includes('042918'));
@@ -200,7 +223,7 @@ test('otpCodeEmail: static subject, big monospace box, NO label/link/secret', ()
     assert.ok(!m.html.includes(forbidden), `OTP HTML must not contain ${forbidden}`);
     assert.ok(!m.text.includes(forbidden), `OTP text must not contain ${forbidden}`);
   }
-  const otpBodyBeforeFooter = m.html.split('bgcolor="#eef2fa" style="padding:16px 28px')[0];
+  const otpBodyBeforeFooter = m.html.split('bgcolor="#eef2fa" style="padding:16px 32px')[0];
   assert.ok(!otpBodyBeforeFooter.includes('<a '), 'OTP body must not contain anchor links');
   assert.ok(!otpBodyBeforeFooter.includes('href='), 'OTP body must not contain href');
   assert.ok(!/href=["']?https?:/i.test(m.html), 'OTP HTML must not contain any http(s) link');
@@ -227,6 +250,11 @@ test('quickSendLinkEmail: static subject, label escaped & never in subject, no 6
   assert.ok(m.html.includes('Open download link'));
   assert.ok(m.html.includes('Send me a code'));
   assert.ok(m.html.includes(`href="${url}"`));
+  assert.ok(m.html.includes('<td width="1%" valign="top" style="padding:0 20px 0 0;font-size:14px;font-weight:700;line-height:1.45;color:#4a5670;white-space:nowrap;">About</td>'), 'first info box label cell keeps width="1%" and nowrap');
+  assert.ok(m.html.includes('<td width="1%" valign="top" style="padding:10px 20px 0 0;font-size:14px;font-weight:700;line-height:1.45;color:#4a5670;white-space:nowrap;">Expires</td>'), 'subsequent info box row uses 10px top padding');
+  assert.ok(m.html.includes('<td valign="top" style="padding:0 0 0 0;font-size:15px;line-height:1.45;color:#0f172a;word-break:break-word;">Election File &lt;script&gt;'), 'info box value cell is 15px');
+  assert.ok(m.html.includes('font-size:15px;line-height:1.6;color:#0f172a;'), 'code note is 15px');
+  assert.ok(m.html.includes('font-size:14px;line-height:1.55;color:#4a5670;'), 'muted ignore note is 14px');
   assert.ok(m.html.includes('Election File &lt;script&gt;'));
   assert.ok(m.html.includes('Jan 5, 2027, 3:00 PM EST &lt;script&gt;'));
   assert.ok(m.html.includes('2 downloads &lt;script&gt;'));
