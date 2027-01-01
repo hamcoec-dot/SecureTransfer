@@ -18,19 +18,22 @@ test back end with `?staging`.
 | "Resend invite", "Make / Remove administrator" | 2026-12-11 |
 | Files up to 2 GB | 2026-12-14 |
 | Quick send email code, auto-email link, status, re-save & retry | 2026-12-31 |
+| Branded HTML emails & seal image (PR #7, #8) | 2027-01-01 |
 
-Feature work requested so far is finished. No pull requests were open on 2026-12-31.
+Feature work requested so far is finished. No pull requests were open on 2027-01-01.
 
 ## Open items
 None is urgent.
 - The owner still needed to add a passkey on the live site (noted 2026-11-08).
 - Not verified on real Identity Platform: whether an older setup link stops working after "Resend invite". The
   emulator keeps it working. The page makes no claim either way, so keep it that way until tested.
-- Optional: bump google-github-actions/auth and setup-gcloud in deploy-target.yml (routine Node 20 deprecation notice).
 
-Settled (2026-12-31): `preview.html` and `CLAUDE.md` removed; Firestore TTL backstop stays off (`"ttl": false` in
-`firestore.indexes.json`, step removed from `docs/DEPLOY.md`); administrators keep both `@govotehamiltontn.gov` and
-`@hamiltontn.gov`; `actions/checkout` and `actions/setup-node` bumped to v7.
+Settled (2026-12-31 / 2027-01-01): `preview.html` and `CLAUDE.md` removed; Firestore TTL backstop stays off
+(`"ttl": false` in `firestore.indexes.json`, step removed from `docs/DEPLOY.md`); administrators keep both
+`@govotehamiltontn.gov` and `@hamiltontn.gov`; `actions/checkout` and `actions/setup-node` bumped to v7;
+`google-github-actions/auth` (v3.1.0) and `setup-gcloud` (v3.0.1) bumped to Node.js 24 in PR #9 (`f4f2b75`);
+email footer uses public office info (`700 River Terminal Road, Chattanooga, TN 37406`, `423-209-8683 (VOTE)`,
+`vote@hamiltontn.gov`).
 
 ## Easy to get wrong
 - Sign-in hooks must be registered at their `run.app` addresses. A deploy can register `cloudfunctions.net`
